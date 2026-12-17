@@ -1,0 +1,6 @@
+{
+  "name": "Smart Scan",
+  "description": "All-in-One Barcode, QR Code & Bangladesh NID Smart Card Scanner with on-device OCR and encrypted local scan history.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

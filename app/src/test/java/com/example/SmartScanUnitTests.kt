@@ -1,0 +1,167 @@
+package com.example
+
+import com.example.domain.classifier.SmartContentClassifier
+import com.example.domain.model.BarcodeFormatType
+import com.example.domain.model.SmartContentType
+import com.example.scanner.barcode.ScanDeduplicator
+import com.example.scanner.nid.BangladeshNidParser
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class SmartScanUnitTests {
+
+    @Test
+    fun `classify https website url as non-suspicious`() {
+        val result = SmartContentClassifier.classify(
+            "https://www.bangladesh.gov.bd/services",
+            BarcodeFormatType.QR_CODE
+        )
+        assertEquals(SmartContentType.WEBSITE_URL, result.contentType)
+        assertNotNull(result.urlSecurityReport)
+        assertFalse(result.urlSecurityReport!!.isSuspicious)
+    }
+
+    @Test
+    fun `flag suspicious http ip and javascript urls`() {
+        val httpIp = SmartContentClassifier.classify(
+            "http://192.168.1.10/login.apk",
+            BarcodeFormatType.QR_CODE
+        )
+        assertEquals(SmartContentType.WEBSITE_URL, httpIp.contentType)
+        assertTrue(httpIp.urlSecurityReport!!.isSuspicious)
+        assertTrue(httpIp.urlSecurityReport.warningReasons.size >= 2)
+
+        val jsPayload = SmartContentClassifier.classify(
+            "javascript:alert(1)",
+            BarcodeFormatType.QR_CODE
+        )
+        assertEquals(SmartContentType.WEBSITE_URL, jsPayload.contentType)
+        assertTrue(jsPayload.urlSecurityReport!!.isSuspicious)
+    }
+
+    @Test
+    fun `classify wifi qr payload accurately`() {
+        val result = SmartContentClassifier.classify(
+            "WIFI:S:Office_5G;T:WPA;P:S3cr3t\\;Pass;H:true;;",
+            BarcodeFormatType.QR_CODE
+        )
+        assertEquals(SmartContentType.WIFI_CONFIG, result.contentType)
+        assertEquals("Office_5G", result.wifiDetails?.ssid)
+        assertEquals("WPA", result.wifiDetails?.securityType)
+        assertEquals("S3cr3t;Pass", result.wifiDetails?.password)
+        assertTrue(result.wifiDetails?.isHidden == true)
+    }
+
+    @Test
+    fun `classify vcard contact payload accurately`() {
+        val vcard = """
+            BEGIN:VCARD
+            VERSION:3.0
+            FN:Tariq Rahman
+            TEL:+8801711000000
+            EMAIL:tariq@example.com
+            ORG:Dhaka Tech
+            END:VCARD
+        """.trimIndent()
+        val result = SmartContentClassifier.classify(vcard, BarcodeFormatType.QR_CODE)
+        assertEquals(SmartContentType.CONTACT_VCARD, result.contentType)
+        assertEquals("Tariq Rahman", result.contactDetails?.name)
+        assertEquals("+8801711000000", result.contactDetails?.phone)
+        assertEquals("tariq@example.com", result.contactDetails?.email)
+    }
+
+    @Test
+    fun `classify banglaqr emvco payment payload`() {
+        val emv = "00020101021129370016A000000677010111011300880170000005303050540550.005802BD5910bKash Shop6005Dhaka6304ABCD"
+        val result = SmartContentClassifier.classify(emv, BarcodeFormatType.QR_CODE)
+        assertEquals(SmartContentType.PAYMENT_QR, result.contentType)
+        assertEquals("BDT", result.paymentDetails?.currency)
+        assertEquals("50.00", result.paymentDetails?.amount)
+        assertEquals("bKash Shop", result.paymentDetails?.merchantOrPayee)
+    }
+
+    @Test
+    fun `classify product barcode ean13 and distinguish 1d tracking from phone`() {
+        val ean = SmartContentClassifier.classify("8901058852127", BarcodeFormatType.EAN_13)
+        assertEquals(SmartContentType.PRODUCT_BARCODE, ean.contentType)
+        assertTrue(ean.productOriginHint?.contains("India") == true)
+
+        val code128Numeric = SmartContentClassifier.classify("123456789012", BarcodeFormatType.CODE_128)
+        assertEquals(SmartContentType.PLAIN_TEXT, code128Numeric.contentType)
+
+        val bdPhone = SmartContentClassifier.classify("01711223344", BarcodeFormatType.QR_CODE)
+        assertEquals(SmartContentType.PHONE_NUMBER, bdPhone.contentType)
+    }
+
+    @Test
+    fun `parse bangladesh smart nid ocr text in bengali and english`() {
+        val ocrSample = """
+            গণপ্রজাতন্ত্রী বাংলাদেশ সরকার
+            জাতীয় পরিচয় পত্র
+            নাম: তারিকুর রহমান
+            Name: TARIQUR RAHMAN
+            পিতা: আব্দুল করিম
+            মাতা: সালেহা বেগম
+            Date of Birth: 14 Aug 1994
+            NID No: ৫৬৮১২৩৪৯০১
+            ঠিকানা: বাসা ১২, রোড ৫, ধানমন্ডি, ঢাকা-১২০৫
+            Blood Group: O+
+        """.trimIndent()
+
+        val parsed = BangladeshNidParser.parse(ocrSample)
+        assertEquals("TARIQUR RAHMAN", parsed.nameEnglish)
+        assertEquals("তারিকুর রহমান", parsed.nameBangla)
+        assertEquals("568 123 4901", parsed.nidNumber)
+        assertEquals("14 Aug 1994", parsed.dateOfBirth)
+        assertEquals("O+", parsed.bloodGroup)
+        assertEquals("আব্দুল করিম", parsed.fatherName)
+        assertEquals("সালেহা বেগম", parsed.motherName)
+        assertTrue(parsed.address.contains("ধানমন্ডি"))
+    }
+
+    @Test
+    fun `parse smart nid with visarga colons, multiline labels, and ocr digit confusions`() {
+        val noisyOcr = """
+            Government of the People's Republic of Bangladesh
+            NATIONAL ID CARD
+            নামঃ
+            সাবিনা ইয়াসমিন
+            Name
+            SABINA EASMIN
+            পিতাঃ
+            আলী আকবর
+            মাতাঃ
+            রোকেয়া বেগম
+            Date of Birth: O5 Sep 1997
+            NID No.
+            78O 45l 9S23
+            Blood Group: 0+
+        """.trimIndent()
+
+        assertTrue(BangladeshNidParser.looksLikeBangladeshNid(noisyOcr))
+        val parsed = BangladeshNidParser.parse(noisyOcr)
+        assertEquals("SABINA EASMIN", parsed.nameEnglish)
+        assertEquals("সাবিনা ইয়াসমিন", parsed.nameBangla)
+        assertEquals("780 451 9523", parsed.nidNumber)
+        assertEquals("05 Sep 1997", parsed.dateOfBirth)
+        assertEquals("O+", parsed.bloodGroup)
+        assertEquals("আলী আকবর", parsed.fatherName)
+        assertEquals("রোকেয়া বেগম", parsed.motherName)
+    }
+
+    @Test
+    fun `live nid detector rejects unrelated text`() {
+        assertFalse(BangladeshNidParser.looksLikeBangladeshNid("Receipt #42\nCoffee 150 BDT\nThank you"))
+    }
+
+    @Test
+    fun `deduplicator blocks rapid duplicates within cooldown`() {
+        val dedup = ScanDeduplicator(cooldownMillis = 2000L)
+        assertTrue(dedup.shouldEmit("QR_CODE:hello", now = 1000L))
+        assertFalse(dedup.shouldEmit("QR_CODE:hello", now = 2500L))
+        assertTrue(dedup.shouldEmit("QR_CODE:hello", now = 3500L))
+    }
+}
