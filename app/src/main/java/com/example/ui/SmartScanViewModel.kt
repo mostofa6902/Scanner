@@ -234,7 +234,7 @@ class SmartScanViewModel(application: Application) : AndroidViewModel(applicatio
     fun loadNidFromUri(uri: Uri) {
         viewModelScope.launch {
             val bitmap = withContext(Dispatchers.IO) {
-                UniversalBarcodeScanner.decodeOrientedBitmap(app, uri, maxDim = 2048)
+                UniversalBarcodeScanner.decodeOrientedBitmap(app, uri, maxDim = 2560)
             }
             if (bitmap != null) {
                 setNidSourceBitmap(bitmap)
@@ -305,10 +305,14 @@ class SmartScanViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     fun setNidBarcodeOnlyMode(enabled: Boolean) {
-        _nidState.update {
-            it.copy(
+        _nidState.update { state ->
+            val clearStaleBarcodeResult = !enabled && state.sourceBitmap == null && state.nidData != null
+            state.copy(
                 barcodeOnlyMode = enabled,
-                barcodeScanError = null
+                barcodeScanError = null,
+                nidData = if (clearStaleBarcodeResult) null else state.nidData,
+                preDecodedBarcodeText = if (clearStaleBarcodeResult) "" else state.preDecodedBarcodeText,
+                preDecodedBarcodeFormat = if (clearStaleBarcodeResult) "" else state.preDecodedBarcodeFormat
             )
         }
     }

@@ -5,6 +5,8 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Matrix
 import android.hardware.camera2.CaptureRequest
+import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
 import android.util.Log
 import android.util.Size
@@ -45,9 +47,11 @@ import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.example.domain.classifier.SmartContentClassifier
 import com.example.domain.model.ScannedCodeResult
+import com.example.scanner.barcode.BarcodeImageEnhancer
 import com.example.scanner.barcode.ScanDeduplicator
 import com.example.scanner.barcode.ScanMode
 import com.example.scanner.barcode.UniversalBarcodeScanner
+import com.example.scanner.barcode.ZxingFallbackDecoder
 import com.example.scanner.nid.BangladeshNidParser
 import com.google.android.gms.tasks.Tasks
 import com.google.mlkit.vision.barcode.BarcodeScanner
@@ -183,7 +187,9 @@ private fun triggerFocusAtPoint(
     y: Float,
     mainExecutor: Executor,
     onStateChanged: (FocusVisualState) -> Unit,
-    autoCancelSeconds: Long = 3L,
+    autoCancelSeconds: Long = 2L,
+    isFocusingRef: AtomicBoolean? = null,
+    showVisual: Boolean = true,
     onCompleted: ((Boolean) -> Unit)? = null
 ) {
     val offset = Offset(x, y)
@@ -195,30 +201,38 @@ private fun triggerFocusAtPoint(
         .setAutoCancelDuration(autoCancelSeconds, TimeUnit.SECONDS)
         .build()
 
-    onStateChanged(FocusVisualState(offset, FocusVisualStatus.FOCUSING))
+    if (showVisual) {
+        onStateChanged(FocusVisualState(offset, FocusVisualStatus.FOCUSING))
+    }
 
     val supported = runCatching { camera.cameraInfo.isFocusMeteringSupported(action) }.getOrDefault(true)
     if (!supported) {
-        onStateChanged(FocusVisualState(offset, FocusVisualStatus.FAILED))
+        isFocusingRef?.set(false)
+        if (showVisual) onStateChanged(FocusVisualState(offset, FocusVisualStatus.FAILED))
         onCompleted?.invoke(false)
         return
     }
 
+    isFocusingRef?.set(true)
     val future = runCatching { camera.cameraControl.startFocusAndMetering(action) }.getOrNull()
     if (future == null) {
-        onStateChanged(FocusVisualState(offset, FocusVisualStatus.FAILED))
+        isFocusingRef?.set(false)
+        if (showVisual) onStateChanged(FocusVisualState(offset, FocusVisualStatus.FAILED))
         onCompleted?.invoke(false)
         return
     }
 
     future.addListener({
+        isFocusingRef?.set(false)
         val success = runCatching { future.get().isFocusSuccessful }.getOrDefault(false)
-        onStateChanged(
-            FocusVisualState(
-                offset = offset,
-                status = if (success) FocusVisualStatus.LOCKED else FocusVisualStatus.FAILED
+        if (showVisual) {
+            onStateChanged(
+                FocusVisualState(
+                    offset = offset,
+                    status = if (success) FocusVisualStatus.LOCKED else FocusVisualStatus.FAILED
+                )
             )
-        )
+        }
         onCompleted?.invoke(success)
     }, mainExecutor)
 }
@@ -280,6 +294,11 @@ fun CameraBarcodeScannerView(
     val lastAutoZoomMs = remember { AtomicLong(0L) }
     val bindTimeMs = remember { AtomicLong(0L) }
     val lastRoiFallbackMs = remember { AtomicLong(0L) }
+    val lastSilentRefocusMs = remember { AtomicLong(0L) }
+    val lastDecodedMs = remember { AtomicLong(0L) }
+    val isFocusing = remember { AtomicBoolean(false) }
+    val liveFallbackPass = remember { AtomicInteger(0) }
+    val mainHandler = remember { Handler(Looper.getMainLooper()) }
 
     val getOrCreateScanner: (ScanMode) -> BarcodeScanner = remember {
         { mode ->
@@ -330,6 +349,8 @@ fun CameraBarcodeScannerView(
     LaunchedEffect(scanMode, isScreenActive) {
         if (!isScreenActive) return@LaunchedEffect
         activeScannerRef.set(getOrCreateScanner(scanMode))
+        deduplicator.reset()
+        liveFallbackPass.set(0)
     }
 
     LaunchedEffect(torchEnabled, camera, useFrontCamera, isScreenActive) {
@@ -349,6 +370,7 @@ fun CameraBarcodeScannerView(
 
     DisposableEffect(Unit) {
         onDispose {
+            mainHandler.removeCallbacksAndMessages(null)
             runCatching { activeAnalysisRef.getAndSet(null)?.clearAnalyzer() }
             activeScannerRef.set(null)
             analyzerExecutor.shutdown()
@@ -361,6 +383,7 @@ fun CameraBarcodeScannerView(
 
     DisposableEffect(lifecycleOwner, useFrontCamera, isScreenActive) {
         if (!isScreenActive) {
+            mainHandler.removeCallbacksAndMessages(null)
             runCatching { activeAnalysisRef.getAndSet(null)?.clearAnalyzer() }
             cameraRef.set(null)
             camera = null
@@ -411,9 +434,9 @@ fun CameraBarcodeScannerView(
                     }
 
                     try {
-                        // Fast synchronous YUV pass on background analyzer thread
+                        // 1) Fast synchronous ML Kit YUV pass
                         val fastBarcodes = runCatching {
-                            Tasks.await(client.process(inputImage), 900L, TimeUnit.MILLISECONDS)
+                            Tasks.await(client.process(inputImage), 650L, TimeUnit.MILLISECONDS)
                         }.getOrDefault(emptyList())
 
                         var emitted = false
@@ -422,6 +445,7 @@ fun CameraBarcodeScannerView(
                             val format = SmartContentClassifier.mapMlKitFormat(barcode.format)
                             val key = "${format.name}:$raw"
                             if (deduplicator.shouldEmit(key)) {
+                                lastDecodedMs.set(SystemClock.elapsedRealtime())
                                 val classified = SmartContentClassifier.classify(raw, format)
                                 mainExecutor.execute {
                                     if (!isDisposed.get() && !latestPaused) {
@@ -433,28 +457,109 @@ fun CameraBarcodeScannerView(
                             }
                         }
 
-                        // Throttled ROI + contrast + adaptive-threshold fallback for dense laminated PDF417 barcodes
+                        // 2) Zero-bitmap Y-plane extraction for instant ZXing decode + blur-aware autofocus
                         val now = SystemClock.elapsedRealtime()
+                        val yPlaneData = if (!emitted && !isDisposed.get() && !latestPaused) {
+                            extractTightYPlane(imageProxy)
+                        } else {
+                            null
+                        }
+
+                        if (!emitted && yPlaneData != null) {
+                            // Fast zero-bitmap ZXing PDF417/1D/2D check on raw luminance plane
+                            val yW = yPlaneData.width
+                            val yH = yPlaneData.height
+                            val zxingHits = if (mode == ScanMode.NID_BARCODE || mode == ScanMode.BARCODE_ONLY || mode == ScanMode.ALL) {
+                                runCatching {
+                                    ZxingFallbackDecoder.decodeYuvStrip(
+                                        yBytes = yPlaneData.bytes,
+                                        dataWidth = yW,
+                                        dataHeight = yH,
+                                        left = (yW * 0.04f).toInt(),
+                                        top = (yH * 0.06f).toInt(),
+                                        width = (yW * 0.92f).toInt(),
+                                        height = (yH * 0.88f).toInt(),
+                                        mode = mode,
+                                        includeInverted = false
+                                    )
+                                }.getOrDefault(emptyList())
+                            } else {
+                                emptyList()
+                            }
+                            val zxingFirst = zxingHits.firstOrNull()?.result
+                            if (zxingFirst != null && !isDisposed.get() && !latestPaused) {
+                                val key = "${zxingFirst.format.name}:${zxingFirst.rawValue}"
+                                if (deduplicator.shouldEmit(key)) {
+                                    lastDecodedMs.set(now)
+                                    mainExecutor.execute {
+                                        if (!isDisposed.get() && !latestPaused) {
+                                            latestOnDetected(zxingFirst)
+                                        }
+                                    }
+                                    emitted = true
+                                }
+                            }
+
+                            // Blur-aware silent continuous refocus (never interrupts an active AF sweep or recent tap)
+                            if (!emitted && !usingFront && !isFocusing.get()) {
+                                val cam = cameraRef.get()
+                                val sharpness = BarcodeImageEnhancer.computeSharpnessScore(
+                                    yPlaneData.bytes,
+                                    yW,
+                                    yH
+                                )
+                                val isBlurry = sharpness < 185f
+                                val idleTooLong = now - maxOf(bindTimeMs.get(), lastDecodedMs.get()) > 2300L
+                                val userRecentlyInteracted = now - lastUserInteractionMs.get() < 2800L
+                                val silentCooldown = now - lastSilentRefocusMs.get() < 2000L
+                                if (cam != null && (isBlurry || idleTooLong) && !userRecentlyInteracted && !silentCooldown) {
+                                    lastSilentRefocusMs.set(now)
+                                    mainHandler.post {
+                                        val activeCam = cameraRef.get()
+                                        if (!isDisposed.get() && latestScreenActive && activeCam != null &&
+                                            !isFocusing.get() && previewView.width > 0 && previewView.height > 0
+                                        ) {
+                                            triggerFocusAtPoint(
+                                                camera = activeCam,
+                                                previewView = previewView,
+                                                x = previewView.width / 2f,
+                                                y = previewView.height / 2f,
+                                                mainExecutor = mainExecutor,
+                                                onStateChanged = { latestOnFocusState(it) },
+                                                autoCancelSeconds = 2L,
+                                                isFocusingRef = isFocusing,
+                                                showVisual = false
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // 3) Lightweight 1-pass-per-frame enhanced ROI fallback (shadow normalization / sharpen / adaptive / deskew)
                         val shouldRunRoi = !emitted &&
                             !isDisposed.get() &&
                             !latestPaused &&
                             (mode == ScanMode.NID_BARCODE || mode == ScanMode.BARCODE_ONLY || mode == ScanMode.ALL) &&
-                            now - lastRoiFallbackMs.get() >= (if (mode == ScanMode.NID_BARCODE) 360L else 650L)
+                            now - lastRoiFallbackMs.get() >= (if (mode == ScanMode.NID_BARCODE) 220L else 420L)
 
                         if (shouldRunRoi) {
                             lastRoiFallbackMs.set(now)
+                            val passIdx = liveFallbackPass.getAndIncrement()
                             val upright = imageProxyToUprightBitmap(imageProxy, rotationDeg)
                             if (upright != null) {
                                 try {
-                                    val fallbackHits = barcodeScannerHelper.decodeLiveBarcodeRoiFallbackSync(
+                                    val fallbackHits = barcodeScannerHelper.decodeLiveBarcodeFrameStepSync(
                                         frameBitmap = upright,
                                         scanner = client,
-                                        isNidMode = mode == ScanMode.NID_BARCODE
+                                        mode = mode,
+                                        passIndex = passIdx
                                     )
                                     val first = fallbackHits.firstOrNull()?.result
                                     if (first != null && !isDisposed.get() && !latestPaused) {
                                         val key = "${first.format.name}:${first.rawValue}"
                                         if (deduplicator.shouldEmit(key)) {
+                                            lastDecodedMs.set(now)
                                             mainExecutor.execute {
                                                 if (!isDisposed.get() && !latestPaused) {
                                                     latestOnDetected(first)
@@ -501,15 +606,18 @@ fun CameraBarcodeScannerView(
                     boundUseCasesRef.set(useCases)
                     cameraRef.set(bound)
                     camera = bound
-                    bindTimeMs.set(SystemClock.elapsedRealtime())
+                    val boundNow = SystemClock.elapsedRealtime()
+                    bindTimeMs.set(boundNow)
+                    lastDecodedMs.set(boundNow)
+                    isFocusing.set(false)
 
                     if (bound.cameraInfo.hasFlashUnit() && !usingFront) {
                         runCatching { bound.cameraControl.enableTorch(torchEnabled) }
                     }
 
-                    val scheduleCenterRefocus: (Long) -> Unit = { delayMs ->
+                    val scheduleCenterRefocus: (Long, Boolean) -> Unit = { delayMs, showRing ->
                         if (!usingFront) {
-                            previewView.postDelayed({
+                            mainHandler.postDelayed({
                                 val cam = cameraRef.get()
                                 if (!isDisposed.get() && latestScreenActive && cam != null &&
                                     previewView.width > 0 && previewView.height > 0
@@ -521,15 +629,17 @@ fun CameraBarcodeScannerView(
                                         y = previewView.height / 2f,
                                         mainExecutor = mainExecutor,
                                         onStateChanged = { latestOnFocusState(it) },
-                                        autoCancelSeconds = 3L
+                                        autoCancelSeconds = 2L,
+                                        isFocusingRef = isFocusing,
+                                        showVisual = showRing
                                     )
                                 }
                             }, delayMs)
                         }
                     }
 
-                    // Initial gentle AF/AE kick shortly after opening camera
-                    scheduleCenterRefocus(350L)
+                    // Immediate fast AF/AE lock shortly after opening camera
+                    scheduleCenterRefocus(220L, true)
 
                     latestOnControlReady(
                         CameraControlHandle(
@@ -544,7 +654,9 @@ fun CameraBarcodeScannerView(
                                         y = previewView.height / 2f,
                                         mainExecutor = mainExecutor,
                                         onStateChanged = { latestOnFocusState(it) },
-                                        autoCancelSeconds = 4L
+                                        autoCancelSeconds = 3L,
+                                        isFocusingRef = isFocusing,
+                                        showVisual = true
                                     )
                                 }
                             },
@@ -558,7 +670,7 @@ fun CameraBarcodeScannerView(
                                     latestOnZoom(clamped)
                                 }
                                 // Refocus smoothly at the new zoom level
-                                scheduleCenterRefocus(180L)
+                                scheduleCenterRefocus(150L, false)
                             },
                             isReady = true
                         )
@@ -578,7 +690,7 @@ fun CameraBarcodeScannerView(
                             }
 
                             override fun onScaleEnd(detector: ScaleGestureDetector) {
-                                scheduleCenterRefocus(160L)
+                                scheduleCenterRefocus(140L, false)
                             }
                         }
                     )
@@ -610,7 +722,9 @@ fun CameraBarcodeScannerView(
                                         y = event.y,
                                         mainExecutor = mainExecutor,
                                         onStateChanged = { latestOnFocusState(it) },
-                                        autoCancelSeconds = 4L
+                                        autoCancelSeconds = 3L,
+                                        isFocusingRef = isFocusing,
+                                        showVisual = true
                                     )
                                 }
                             }
@@ -627,6 +741,7 @@ fun CameraBarcodeScannerView(
 
             onDispose {
                 isDisposed.set(true)
+                mainHandler.removeCallbacksAndMessages(null)
                 runCatching { activeAnalysisRef.getAndSet(null)?.clearAnalyzer() }
                 cameraRef.set(null)
                 camera = null
@@ -703,6 +818,8 @@ fun NidCameraCaptureView(
     val consecutiveNidHits = remember { AtomicInteger(0) }
     val latestLiveBarcodeText = remember { AtomicReference("") }
     val latestLiveBarcodeFormat = remember { AtomicReference("") }
+    val isFocusing = remember { AtomicBoolean(false) }
+    val mainHandler = remember { Handler(Looper.getMainLooper()) }
 
     LaunchedEffect(torchEnabled, camera, isScreenActive) {
         if (!isScreenActive) return@LaunchedEffect
@@ -715,6 +832,7 @@ fun NidCameraCaptureView(
 
     DisposableEffect(Unit) {
         onDispose {
+            mainHandler.removeCallbacksAndMessages(null)
             runCatching { activeAnalysisRef.getAndSet(null)?.clearAnalyzer() }
             captureExecutor.shutdown()
             analysisExecutor.shutdown()
@@ -938,6 +1056,30 @@ fun NidCameraCaptureView(
                         runCatching { bound.cameraControl.enableTorch(torchEnabled) }
                     }
 
+                    val scheduleNidRefocus: (Long, Boolean) -> Unit = { delayMs, showRing ->
+                        mainHandler.postDelayed({
+                            val cam = cameraRef.get()
+                            if (!isDisposed.get() && latestScreenActive && cam != null &&
+                                previewView.width > 0 && previewView.height > 0
+                            ) {
+                                triggerFocusAtPoint(
+                                    camera = cam,
+                                    previewView = previewView,
+                                    x = previewView.width / 2f,
+                                    y = previewView.height / 2f,
+                                    mainExecutor = mainExecutor,
+                                    onStateChanged = { latestOnFocusState(it) },
+                                    autoCancelSeconds = 2L,
+                                    isFocusingRef = isFocusing,
+                                    showVisual = showRing
+                                )
+                            }
+                        }, delayMs)
+                    }
+
+                    // Immediate fast AF/AE lock on opening NID Card OCR camera
+                    scheduleNidRefocus(240L, true)
+
                     onCaptureReady {
                         val savedCode = latestLiveBarcodeText.get()
                         val savedFmt = latestLiveBarcodeFormat.get()
@@ -955,7 +1097,10 @@ fun NidCameraCaptureView(
                                         x = previewView.width / 2f,
                                         y = previewView.height / 2f,
                                         mainExecutor = mainExecutor,
-                                        onStateChanged = { latestOnFocusState(it) }
+                                        onStateChanged = { latestOnFocusState(it) },
+                                        autoCancelSeconds = 3L,
+                                        isFocusingRef = isFocusing,
+                                        showVisual = true
                                     )
                                 }
                             },
@@ -967,6 +1112,7 @@ fun NidCameraCaptureView(
                                     cam.cameraControl.setZoomRatio(clamped)
                                     latestOnZoom(clamped)
                                 }
+                                scheduleNidRefocus(150L, false)
                             },
                             isReady = true
                         )
@@ -982,6 +1128,10 @@ fun NidCameraCaptureView(
                                 runCatching { bound.cameraControl.setZoomRatio(nextZoom) }
                                 latestOnZoom(nextZoom)
                                 return true
+                            }
+
+                            override fun onScaleEnd(detector: ScaleGestureDetector) {
+                                scheduleNidRefocus(140L, false)
                             }
                         }
                     )
@@ -1011,7 +1161,10 @@ fun NidCameraCaptureView(
                                         x = event.x,
                                         y = event.y,
                                         mainExecutor = mainExecutor,
-                                        onStateChanged = { latestOnFocusState(it) }
+                                        onStateChanged = { latestOnFocusState(it) },
+                                        autoCancelSeconds = 3L,
+                                        isFocusingRef = isFocusing,
+                                        showVisual = true
                                     )
                                 }
                             }
@@ -1028,6 +1181,7 @@ fun NidCameraCaptureView(
 
             onDispose {
                 isDisposed.set(true)
+                mainHandler.removeCallbacksAndMessages(null)
                 runCatching { activeAnalysisRef.getAndSet(null)?.clearAnalyzer() }
                 cameraRef.set(null)
                 camera = null
@@ -1080,6 +1234,88 @@ private fun imageProxyToUprightBitmap(image: ImageProxy, rotationDegrees: Int): 
         rotated
     } catch (_: Exception) {
         raw
+    }
+}
+
+private data class YPlaneData(
+    val bytes: ByteArray,
+    val width: Int,
+    val height: Int
+)
+
+/**
+ * Extracts a tightly-packed, UPRIGHT grayscale Y-plane buffer directly from CameraX ImageProxy
+ * (respecting rowStride, pixelStride, and sensor rotationDegrees) for zero-bitmap ZXing decoding
+ * and fast Laplacian sharpness scoring.
+ */
+private fun extractTightYPlane(image: ImageProxy): YPlaneData? {
+    val plane = image.planes.firstOrNull() ?: return null
+    val srcW = image.width
+    val srcH = image.height
+    if (srcW < 64 || srcH < 64) return null
+
+    val rowStride = plane.rowStride
+    val pixelStride = plane.pixelStride
+    val buffer = plane.buffer.duplicate()
+    buffer.rewind()
+
+    val tight = ByteArray(srcW * srcH)
+    if (pixelStride == 1 && rowStride == srcW && buffer.remaining() >= tight.size) {
+        buffer.get(tight)
+    } else {
+        val rowBytes = ByteArray(rowStride)
+        val totalRemaining = buffer.remaining()
+        for (y in 0 until srcH) {
+            val offset = y * rowStride
+            if (offset >= totalRemaining) break
+            buffer.position(offset)
+            val toRead = minOf(rowStride, buffer.remaining())
+            buffer.get(rowBytes, 0, toRead)
+            val dstRow = y * srcW
+            var x = 0
+            while (x < srcW) {
+                val srcIdx = x * pixelStride
+                tight[dstRow + x] = if (srcIdx < toRead) rowBytes[srcIdx] else 0
+                x++
+            }
+        }
+    }
+
+    val rot = ((image.imageInfo.rotationDegrees % 360) + 360) % 360
+    if (rot == 0) return YPlaneData(tight, srcW, srcH)
+
+    return when (rot) {
+        90 -> {
+            val dst = ByteArray(srcW * srcH)
+            for (y in 0 until srcH) {
+                val srcRow = y * srcW
+                val dstX = srcH - 1 - y
+                for (x in 0 until srcW) {
+                    dst[x * srcH + dstX] = tight[srcRow + x]
+                }
+            }
+            YPlaneData(dst, srcH, srcW)
+        }
+        180 -> {
+            val dst = ByteArray(srcW * srcH)
+            val last = dst.size - 1
+            for (i in tight.indices) {
+                dst[last - i] = tight[i]
+            }
+            YPlaneData(dst, srcW, srcH)
+        }
+        270 -> {
+            val dst = ByteArray(srcW * srcH)
+            for (y in 0 until srcH) {
+                val srcRow = y * srcW
+                for (x in 0 until srcW) {
+                    val dstY = srcW - 1 - x
+                    dst[dstY * srcH + y] = tight[srcRow + x]
+                }
+            }
+            YPlaneData(dst, srcH, srcW)
+        }
+        else -> YPlaneData(tight, srcW, srcH)
     }
 }
 

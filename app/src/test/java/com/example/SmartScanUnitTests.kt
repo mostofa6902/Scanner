@@ -3,8 +3,14 @@ package com.example
 import com.example.domain.classifier.SmartContentClassifier
 import com.example.domain.model.BarcodeFormatType
 import com.example.domain.model.SmartContentType
+import com.example.scanner.barcode.BarcodeImageEnhancer
 import com.example.scanner.barcode.ScanDeduplicator
+import com.example.scanner.barcode.ScanMode
+import com.example.scanner.barcode.ZxingFallbackDecoder
 import com.example.scanner.nid.BangladeshNidParser
+import com.google.zxing.BarcodeFormat
+import com.google.zxing.RGBLuminanceSource
+import com.google.zxing.pdf417.PDF417Writer
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -248,5 +254,55 @@ class SmartScanUnitTests {
         assertEquals("HASAN MAHMUD", classified.nidData?.nameEnglish)
         assertEquals("21 Jul 1998", classified.nidData?.dateOfBirth)
         assertEquals("A+", classified.nidData?.bloodGroup)
+    }
+
+    @Test
+    fun `zxing fallback decoder reads shadowed synthetic nid pdf417 payload`() {
+        val samplePayload = "<pin>19961234567890123</pin><name>TARIQUL ISLAM</name><DOB>1996-05-14</DOB><bg>O+</bg>"
+        val matrix = PDF417Writer().encode(samplePayload, BarcodeFormat.PDF_417, 640, 200)
+        val w = matrix.width + 40
+        val h = matrix.height + 40
+        val pixels = IntArray(w * h)
+        for (y in 0 until h) {
+            for (x in 0 until w) {
+                val isBlack = x in 20 until (w - 20) && y in 20 until (h - 20) && matrix.get(x - 20, y - 20)
+                // Simulate soft lamination + diagonal shadow gradient across left corner
+                val shadowFactor = if (x + y < (w + h) * 0.42f) 0.48f else 0.92f
+                val baseLum = if (isBlack) 38 else 238
+                val lum = (baseLum * shadowFactor).toInt().coerceIn(0, 255)
+                pixels[y * w + x] = (0xFF shl 24) or (lum shl 16) or (lum shl 8) or lum
+            }
+        }
+        val hits = ZxingFallbackDecoder.decodeLuminance(RGBLuminanceSource(w, h, pixels), ScanMode.NID_BARCODE)
+        assertTrue("Expected ZXing PDF417 fallback to decode shadowed PDF417", hits.isNotEmpty())
+        val first = hits.first().result
+        assertEquals(SmartContentType.NID_SMART_CARD, first.contentType)
+        assertEquals("19961234567890123", first.nidData?.nidNumber)
+        assertEquals("TARIQUL ISLAM", first.nidData?.nameEnglish)
+    }
+
+    @Test
+    fun `sharpness score distinguishes sharp edges from uniform blurry frame`() {
+        val w = 240
+        val h = 180
+        val blurry = ByteArray(w * h) { 128.toByte() }
+        val sharp = ByteArray(w * h) { idx ->
+            val x = idx % w
+            if ((x / 8) % 2 == 0) 30.toByte() else 225.toByte()
+        }
+        val blurryScore = BarcodeImageEnhancer.computeSharpnessScore(blurry, w, h)
+        val sharpScore = BarcodeImageEnhancer.computeSharpnessScore(sharp, w, h)
+        assertTrue("Expected sharpScore ($sharpScore) >> blurryScore ($blurryScore)", sharpScore > blurryScore + 500f)
+    }
+
+    @Test
+    fun `sanitizeReadableBarcode strips unclosed binary blobs and non nid barcode hint is clear`() {
+        val raw = "<pin>19953214567890123</pin><name>TEST USER</name><FP>TRUNCATED_BINARY_BLOB"
+        val clean = BangladeshNidParser.sanitizeReadableBarcode(raw)
+        assertTrue(clean.contains("<pin>19953214567890123</pin>"))
+        assertTrue(!clean.contains("TRUNCATED_BINARY_BLOB"))
+
+        val nonNid = BangladeshNidParser.parse(ocrText = "", barcodeText = "8901234567890", barcodeFormat = "EAN-13")
+        assertEquals("EAN-13 Payload", nonNid.cardTypeHint)
     }
 }

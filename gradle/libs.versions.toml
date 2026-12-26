@@ -44,6 +44,7 @@ mlkitBarcode = "17.3.0"
 mlkitText = "16.0.1"
 tesseract4android = "4.9.0"
 kotlinxSerializationJson = "1.8.1"
+zxingCore = "3.5.3"
 
 
 [libraries]
@@ -102,6 +103,7 @@ mlkit-barcode-scanning = { group = "com.google.mlkit", name = "barcode-scanning"
 mlkit-text-recognition = { group = "com.google.mlkit", name = "text-recognition", version.ref = "mlkitText" }
 tesseract4android = { group = "cz.adaptech.tesseract4android", name = "tesseract4android", version.ref = "tesseract4android" }
 kotlinx-serialization-json = { group = "org.jetbrains.kotlinx", name = "kotlinx-serialization-json", version.ref = "kotlinxSerializationJson" }
+zxing-core = { group = "com.google.zxing", name = "core", version.ref = "zxingCore" }
 
 
 [plugins]

@@ -3,16 +3,14 @@ package com.example.scanner.barcode
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
-import android.graphics.Canvas
-import android.graphics.ColorMatrix
-import android.graphics.ColorMatrixColorFilter
-import android.graphics.Matrix
-import android.graphics.Paint
+import android.graphics.BitmapRegionDecoder
 import android.graphics.Rect
 import android.media.ExifInterface
 import android.net.Uri
+import android.os.Build
 import com.example.domain.classifier.SmartContentClassifier
 import com.example.domain.model.ScannedCodeResult
+import com.google.android.gms.tasks.Tasks
 import com.google.mlkit.vision.barcode.BarcodeScanner
 import com.google.mlkit.vision.barcode.BarcodeScannerOptions
 import com.google.mlkit.vision.barcode.BarcodeScanning
@@ -23,6 +21,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import java.nio.charset.Charset
+import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
@@ -92,21 +91,30 @@ class UniversalBarcodeScanner {
         context: Context,
         uri: Uri,
         mode: ScanMode = ScanMode.ALL,
-        tryCardStrips: Boolean = mode == ScanMode.NID_BARCODE || mode == ScanMode.BARCODE_ONLY || mode == ScanMode.ALL
+        tryCardStrips: Boolean = true
     ): List<DetectedBarcodeInfo> =
         withContext(Dispatchers.IO) {
-            val bitmap = decodeOrientedBitmap(context, uri, maxDim = 2400)
+            val bitmap = decodeOrientedBitmap(context, uri, maxDim = 3000)
                 ?: return@withContext emptyList()
             try {
-                scanBitmapWithFallback(bitmap, mode, tryCardStrips = tryCardStrips)
+                val primaryHits = scanBitmapWithFallback(bitmap, mode, tryCardStrips = tryCardStrips)
+                if (primaryHits.isNotEmpty()) return@withContext primaryHits
+
+                // Last-resort full native sensor resolution strip pass via BitmapRegionDecoder
+                // so even 12MP–50MP photos keep razor-sharp PDF417 bars without OOM!
+                if (tryCardStrips) {
+                    return@withContext scanUriFullResBarcodeBands(context, uri, bitmap, mode)
+                }
+                emptyList()
             } finally {
                 if (!bitmap.isRecycled) bitmap.recycle()
             }
         }
 
     /**
-     * Multi-stage barcode/QR decoder for gallery images, damaged/blurred codes,
-     * rotated photos, and dense laminated PDF417 barcodes on Bangladesh NID cards.
+     * Multi-engine (ML Kit + ZXing PDF417Reader/MultiFormatReader) barcode decoder with
+     * automatic barcode-band detection, Retinex shadow removal, unsharp-mask sharpening,
+     * small-angle deskew, quiet-zone white borders, and rotated retries.
      */
     suspend fun scanBitmapWithFallback(
         bitmap: Bitmap,
@@ -115,92 +123,108 @@ class UniversalBarcodeScanner {
     ): List<DetectedBarcodeInfo> {
         val scanner = createClient(mode)
         return try {
-            // Pass 1: Original image
-            val pass1 = processImage(scanner, InputImage.fromBitmap(bitmap, 0))
-            if (pass1.isNotEmpty()) return pass1
-
-            // Pass 2: Grayscale contrast boost (recovers low-contrast / glared laminated codes)
-            val highContrast = createHighContrastBitmap(bitmap, contrast = 1.65f, brightness = 6f)
-            try {
-                val pass2 = processImage(scanner, InputImage.fromBitmap(highContrast, 0))
-                if (pass2.isNotEmpty()) return pass2
-            } finally {
-                if (!highContrast.isRecycled) highContrast.recycle()
+            // Stage 1: Raw full image (ML Kit then ZXing)
+            decodeBothEngines(scanner, bitmap, mode, includeInverted = false).let {
+                if (it.isNotEmpty()) return it
             }
 
-            // Pass 3: Upscale small images (helps dense PDF417 & tiny 1D bars)
-            if (bitmap.width < 1600 && bitmap.height < 1600) {
-                val scale = (1800f / maxOf(bitmap.width, bitmap.height).coerceAtLeast(1)).coerceIn(1.3f, 2.4f)
-                val scaled = Bitmap.createScaledBitmap(
-                    bitmap,
-                    (bitmap.width * scale).toInt().coerceAtLeast(1),
-                    (bitmap.height * scale).toInt().coerceAtLeast(1),
-                    true
-                )
-                try {
-                    val pass3 = processImage(scanner, InputImage.fromBitmap(scaled, 0))
-                    if (pass3.isNotEmpty()) return pass3
-                } finally {
-                    if (!scaled.isRecycled && scaled !== bitmap) scaled.recycle()
+            // Stage 2: High-contrast + unsharp mask (fast fix for soft/laminated photos)
+            val sharpContrast = withRestoredBitmap(bitmap, contrast = 1.65f, brightness = 6f, sharpen = true)
+            try {
+                decodeBothEngines(scanner, sharpContrast, mode).let { if (it.isNotEmpty()) return it }
+            } finally {
+                recycleIfDistinct(sharpContrast, bitmap)
+            }
+
+            // Stage 3: Auto-detected dense barcode bands (pinpoints PDF417 inside full card photos!)
+            if (tryCardStrips && bitmap.height >= 160) {
+                val bands = BarcodeImageEnhancer.detectBarcodeBands(bitmap, maxBands = 3)
+                for (band in bands) {
+                    val hit = scanStripExhaustive(scanner, bitmap, band, mode, includeDeskew = true)
+                    if (hit.isNotEmpty()) return hit
                 }
             }
 
-            // Pass 4: Targeted horizontal strips for dense NID back PDF417 barcodes
+            // Stage 4: Illumination-normalized full image (removes diagonal shadows/glare)
+            val normalized = BarcodeImageEnhancer.createIlluminationNormalizedBitmap(bitmap, contrastBoost = 1.5f)
+            try {
+                decodeBothEngines(scanner, normalized, mode).let { if (it.isNotEmpty()) return it }
+
+                val normSharp = BarcodeImageEnhancer.createUnsharpMaskBitmap(normalized, amount = 1.55f)
+                try {
+                    decodeBothEngines(scanner, normSharp, mode).let { if (it.isNotEmpty()) return it }
+                } finally {
+                    recycleIfDistinct(normSharp, normalized)
+                }
+            } finally {
+                recycleIfDistinct(normalized, bitmap)
+            }
+
+            // Stage 5: Overlapping horizontal strips (covers any PDF417/1D position even if peak detector missed)
             if (tryCardStrips && bitmap.height >= 200) {
-                val stripResults = scanHorizontalStrips(scanner, bitmap)
-                if (stripResults.isNotEmpty()) return stripResults
-            }
-
-            // Pass 5: Local adaptive threshold (eliminates uneven glare/shadows across laminated PDF417)
-            val adaptive = createAdaptiveThresholdBitmap(bitmap)
-            try {
-                val pass5 = processImage(scanner, InputImage.fromBitmap(adaptive, 0))
-                if (pass5.isNotEmpty()) return pass5
-            } finally {
-                if (!adaptive.isRecycled) adaptive.recycle()
-            }
-
-            // Pass 6: Global glare-resilient threshold
-            val crisp = createCrispThresholdBitmap(bitmap)
-            try {
-                val pass6 = processImage(scanner, InputImage.fromBitmap(crisp, 0))
-                if (pass6.isNotEmpty()) return pass6
-            } finally {
-                if (!crisp.isRecycled) crisp.recycle()
-            }
-
-            // Pass 7: Inverted colors for white-on-black QR codes and dark-surface barcodes
-            val inverted = createInvertedBitmap(bitmap)
-            try {
-                val pass7 = processImage(scanner, InputImage.fromBitmap(inverted, 0))
-                if (pass7.isNotEmpty()) return pass7
-            } finally {
-                if (!inverted.isRecycled) inverted.recycle()
-            }
-
-            // Pass 8: Center-zoomed crop for small or distant codes in large photos
-            if (bitmap.width >= 500 && bitmap.height >= 500) {
-                val centerZoom = createCenterZoomBitmap(bitmap, fraction = 0.62f)
-                try {
-                    val pass8 = processImage(scanner, InputImage.fromBitmap(centerZoom, 0))
-                    if (pass8.isNotEmpty()) return pass8
-                } finally {
-                    if (!centerZoom.isRecycled && centerZoom !== bitmap) centerZoom.recycle()
+                val h = bitmap.height
+                val w = bitmap.width
+                val fixedRegions = listOf(
+                    Rect(0, (h * 0.42f).toInt(), w, (h * 0.78f).toInt()),
+                    Rect(0, (h * 0.50f).toInt(), w, (h * 0.99f).toInt()),
+                    Rect(0, (h * 0.24f).toInt(), w, (h * 0.66f).toInt()),
+                    Rect(0, 0, w, (h * 0.46f).toInt())
+                )
+                for (rect in fixedRegions) {
+                    val hit = scanStripExhaustive(scanner, bitmap, rect, mode, includeDeskew = true)
+                    if (hit.isNotEmpty()) return hit
                 }
             }
 
-            // Pass 9: Rotated retries (90°, 180°, 270°) for sideways/upside-down captures
-            for (angle in listOf(90f, 180f, 270f)) {
-                val rotated = rotateBitmap(bitmap, angle)
+            // Stage 6: Adaptive threshold (gentle t=7 for ink bleed, balanced t=13), crisp global, inverted, zoom
+            for (t in listOf(7, 13)) {
+                val adaptive = BarcodeImageEnhancer.createAdaptiveThresholdBitmap(bitmap, tPercent = t)
                 try {
-                    val rotatedRes = processImage(scanner, InputImage.fromBitmap(rotated, 0))
-                    if (rotatedRes.isNotEmpty()) return rotatedRes
+                    decodeBothEngines(scanner, adaptive, mode).let { if (it.isNotEmpty()) return it }
+                } finally {
+                    recycleIfDistinct(adaptive, bitmap)
+                }
+            }
+
+            val crisp = BarcodeImageEnhancer.createCrispThresholdBitmap(bitmap)
+            try {
+                decodeBothEngines(scanner, crisp, mode).let { if (it.isNotEmpty()) return it }
+            } finally {
+                recycleIfDistinct(crisp, bitmap)
+            }
+
+            val inverted = BarcodeImageEnhancer.createInvertedBitmap(bitmap)
+            try {
+                decodeBothEngines(scanner, inverted, mode, includeInverted = true).let {
+                    if (it.isNotEmpty()) return it
+                }
+            } finally {
+                recycleIfDistinct(inverted, bitmap)
+            }
+
+            if (bitmap.width >= 500 && bitmap.height >= 500) {
+                val centerZoom = BarcodeImageEnhancer.createCenterZoomBitmap(bitmap, fraction = 0.62f)
+                try {
+                    decodeBothEngines(scanner, centerZoom, mode).let { if (it.isNotEmpty()) return it }
+                } finally {
+                    recycleIfDistinct(centerZoom, bitmap)
+                }
+            }
+
+            // Stage 7: Rotated retries (90°, 180°, 270°) with band detection
+            for (angle in listOf(90f, 180f, 270f)) {
+                val rotated = BarcodeImageEnhancer.rotateBitmap(bitmap, angle)
+                try {
+                    decodeBothEngines(scanner, rotated, mode).let { if (it.isNotEmpty()) return it }
                     if (tryCardStrips) {
-                        val stripHit = scanHorizontalStrips(scanner, rotated)
-                        if (stripHit.isNotEmpty()) return stripHit
+                        val bands = BarcodeImageEnhancer.detectBarcodeBands(rotated, maxBands = 2)
+                        for (band in bands) {
+                            val hit = scanStripExhaustive(scanner, rotated, band, mode, includeDeskew = true)
+                            if (hit.isNotEmpty()) return hit
+                        }
                     }
                 } finally {
-                    if (!rotated.isRecycled && rotated !== bitmap) rotated.recycle()
+                    recycleIfDistinct(rotated, bitmap)
                 }
             }
 
@@ -211,86 +235,339 @@ class UniversalBarcodeScanner {
     }
 
     /**
-     * Fast synchronous helper called from ImageAnalysis on a background thread when the normal
-     * full-frame YUV pass misses a dense laminated PDF417 or glared barcode.
+     * Ultra-fast, non-blocking single-pass-per-frame helper for live CameraX ImageAnalysis.
+     * Cycles lightweight enhancement strategies across consecutive frames instead of stalling the
+     * analyzer thread with 9 blocking calls in one frame.
      */
-    fun decodeLiveBarcodeRoiFallbackSync(
+    fun decodeLiveBarcodeFrameStepSync(
         frameBitmap: Bitmap,
         scanner: BarcodeScanner,
-        isNidMode: Boolean
+        mode: ScanMode,
+        passIndex: Int
     ): List<DetectedBarcodeInfo> {
         val w = frameBitmap.width
         val h = frameBitmap.height
-        if (w < 160 || h < 160) return emptyList()
+        if (w < 120 || h < 120) return emptyList()
 
-        // Ordered by likelihood: center viewfinder strip -> lower card band (BD NID PDF417) -> center box
-        val regions = if (isNidMode) {
-            listOf(
-                Rect(0, (h * 0.28f).toInt(), w, (h * 0.78f).toInt()),
-                Rect(0, (h * 0.48f).toInt(), w, (h * 0.96f).toInt()),
-                Rect((w * 0.04f).toInt(), (h * 0.20f).toInt(), (w * 0.96f).toInt(), (h * 0.85f).toInt())
+        val isNid = mode == ScanMode.NID_BARCODE
+        val rect = when (passIndex % 5) {
+            0 -> Rect(0, (h * (if (isNid) 0.28f else 0.22f)).toInt(), w, (h * (if (isNid) 0.74f else 0.78f)).toInt())
+            1 -> Rect(0, (h * (if (isNid) 0.42f else 0.30f)).toInt(), w, (h * (if (isNid) 0.88f else 0.70f)).toInt())
+            2 -> Rect(0, (h * 0.26f).toInt(), w, (h * 0.76f).toInt())
+            3 -> Rect(0, (h * 0.48f).toInt(), w, (h * 0.96f).toInt())
+            else -> Rect((w * 0.04f).toInt(), (h * 0.24f).toInt(), (w * 0.96f).toInt(), (h * 0.76f).toInt())
+        }
+
+        val safeTop = rect.top.coerceIn(0, h - 1)
+        val safeLeft = rect.left.coerceIn(0, w - 1)
+        val cropW = (rect.right - safeLeft).coerceIn(1, w - safeLeft)
+        val cropH = (rect.bottom - safeTop).coerceIn(1, h - safeTop)
+        val rawStrip = Bitmap.createBitmap(frameBitmap, safeLeft, safeTop, cropW, cropH)
+
+        // Cap width at 1360px for live speed while upscaling tiny crops
+        val scaled = if (rawStrip.width < 1100) {
+            val scale = (1320f / rawStrip.width.coerceAtLeast(1)).coerceIn(1.2f, 1.85f)
+            Bitmap.createScaledBitmap(
+                rawStrip,
+                (rawStrip.width * scale).toInt().coerceAtLeast(1),
+                (rawStrip.height * scale).toInt().coerceAtLeast(1),
+                true
+            )
+        } else if (rawStrip.width > 1480) {
+            val scale = 1360f / rawStrip.width
+            Bitmap.createScaledBitmap(
+                rawStrip,
+                1360,
+                (rawStrip.height * scale).toInt().coerceAtLeast(1),
+                true
             )
         } else {
-            listOf(
-                Rect((w * 0.06f).toInt(), (h * 0.25f).toInt(), (w * 0.94f).toInt(), (h * 0.75f).toInt()),
-                Rect((w * 0.14f).toInt(), (h * 0.18f).toInt(), (w * 0.86f).toInt(), (h * 0.82f).toInt())
-            )
+            rawStrip
         }
+        val padded = BarcodeImageEnhancer.addQuietZonePadding(scaled, padXFraction = 0.04f, padYFraction = 0.10f)
 
-        for (rect in regions) {
-            val cropW = (rect.right - rect.left).coerceAtLeast(1)
-            val cropH = (rect.bottom - rect.top).coerceAtLeast(1)
-            if (rect.left + cropW > w || rect.top + cropH > h) continue
-            val strip = Bitmap.createBitmap(frameBitmap, rect.left, rect.top, cropW, cropH)
-            val prepared = if (strip.width < 1400) {
-                val factor = (1600f / strip.width.coerceAtLeast(1)).coerceIn(1.2f, 2.0f)
-                Bitmap.createScaledBitmap(
-                    strip,
-                    (strip.width * factor).toInt().coerceAtLeast(1),
-                    (strip.height * factor).toInt().coerceAtLeast(1),
-                    true
-                )
-            } else {
-                strip
-            }
-            try {
-                // 1) Clean upscaled ROI
-                val rawHit = processImageBlocking(scanner, prepared)
-                if (rawHit.isNotEmpty()) return rawHit
-
-                // 2) High-contrast grayscale ROI (cuts plastic lamination haze)
-                val contrast = createHighContrastBitmap(prepared, contrast = 1.75f, brightness = 8f)
-                try {
-                    val contrastHit = processImageBlocking(scanner, contrast)
-                    if (contrastHit.isNotEmpty()) return contrastHit
-                } finally {
-                    if (!contrast.isRecycled) contrast.recycle()
+        try {
+            return when (passIndex % 5) {
+                0 -> {
+                    // Clean quiet-zone ROI -> ML Kit fast
+                    processImageBlocking(scanner, padded, timeoutMs = 420L)
+                        .ifEmpty { ZxingFallbackDecoder.decodeBitmap(padded, mode) }
                 }
-
-                // 3) Local adaptive threshold (removes uneven glare/shadow across dense PDF417 bars)
-                val adaptive = createAdaptiveThresholdBitmap(prepared)
-                try {
-                    val adaptiveHit = processImageBlocking(scanner, adaptive)
-                    if (adaptiveHit.isNotEmpty()) return adaptiveHit
-                } finally {
-                    if (!adaptive.isRecycled) adaptive.recycle()
+                1 -> {
+                    // Illumination-normalized (kills diagonal shadows/glare!) -> ZXing + ML Kit
+                    val norm = BarcodeImageEnhancer.createIlluminationNormalizedBitmap(padded, contrastBoost = 1.5f)
+                    try {
+                        ZxingFallbackDecoder.decodeBitmap(norm, mode)
+                            .ifEmpty { processImageBlocking(scanner, norm, timeoutMs = 420L) }
+                    } finally {
+                        recycleIfDistinct(norm, padded)
+                    }
                 }
-            } finally {
-                if (!prepared.isRecycled && prepared !== strip) prepared.recycle()
-                if (!strip.isRecycled) strip.recycle()
+                2 -> {
+                    // High-contrast + unsharp mask (pops open soft/ink-bled bars!) -> ML Kit + ZXing
+                    val sharp = withRestoredBitmap(padded, contrast = 1.6f, brightness = 6f, sharpen = true)
+                    try {
+                        processImageBlocking(scanner, sharp, timeoutMs = 420L)
+                            .ifEmpty { ZxingFallbackDecoder.decodeBitmap(sharp, mode) }
+                    } finally {
+                        recycleIfDistinct(sharp, padded)
+                    }
+                }
+                3 -> {
+                    // Gentle adaptive threshold (t=7 preserves narrow white spaces on laminated NID)
+                    val adaptive = BarcodeImageEnhancer.createAdaptiveThresholdBitmap(padded, tPercent = 7)
+                    try {
+                        processImageBlocking(scanner, adaptive, timeoutMs = 420L)
+                            .ifEmpty { ZxingFallbackDecoder.decodeBitmap(adaptive, mode) }
+                    } finally {
+                        recycleIfDistinct(adaptive, padded)
+                    }
+                }
+                else -> {
+                    // Subtle deskew (-2° or +2° alternating) on normalized strip -> ZXing PDF417Reader
+                    val angle = if ((passIndex / 5) % 2 == 0) -2.0f else 2.0f
+                    val norm = BarcodeImageEnhancer.createIlluminationNormalizedBitmap(padded, contrastBoost = 1.5f)
+                    val deskewed = BarcodeImageEnhancer.createDeskewedBitmap(norm, angle)
+                    try {
+                        ZxingFallbackDecoder.decodeBitmap(deskewed, mode)
+                            .ifEmpty { processImageBlocking(scanner, deskewed, timeoutMs = 420L) }
+                    } finally {
+                        recycleIfDistinct(deskewed, norm)
+                        recycleIfDistinct(norm, padded)
+                    }
+                }
             }
+        } finally {
+            recycleIfDistinct(padded, scaled)
+            recycleIfDistinct(scaled, rawStrip)
+            if (!rawStrip.isRecycled) rawStrip.recycle()
         }
-        return emptyList()
     }
 
-    private fun processImageBlocking(scanner: BarcodeScanner, bitmap: Bitmap): List<DetectedBarcodeInfo> {
+    private suspend fun scanUriFullResBarcodeBands(
+        context: Context,
+        uri: Uri,
+        orientedPreview: Bitmap,
+        mode: ScanMode
+    ): List<DetectedBarcodeInfo> {
+        val rotation = readExifRotationDegrees(context, uri)
+        val rawBounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        context.contentResolver.openInputStream(uri)?.use { stream ->
+            BitmapFactory.decodeStream(stream, null, rawBounds)
+        } ?: return emptyList()
+
+        val rawW = rawBounds.outWidth
+        val rawH = rawBounds.outHeight
+        if (rawW < 600 || rawH < 600) return emptyList()
+
+        // Only worth full-res decoding if native image is meaningfully larger than the preview
+        if (maxOf(rawW, rawH) <= maxOf(orientedPreview.width, orientedPreview.height) * 1.15f) {
+            return emptyList()
+        }
+
+        val bands = BarcodeImageEnhancer.detectBarcodeBands(orientedPreview, maxBands = 2)
+        if (bands.isEmpty()) return emptyList()
+
+        val decoder = context.contentResolver.openInputStream(uri)?.use { stream ->
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                BitmapRegionDecoder.newInstance(stream)
+            } else {
+                @Suppress("DEPRECATION")
+                BitmapRegionDecoder.newInstance(stream, false)
+            }
+        } ?: return emptyList()
+
+        val scanner = createClient(mode)
+        return try {
+            for (band in bands) {
+                // Map normalized oriented band back to raw sensor coordinates
+                val normTop = band.top.toFloat() / orientedPreview.height.coerceAtLeast(1)
+                val normBottom = band.bottom.toFloat() / orientedPreview.height.coerceAtLeast(1)
+                val rawRect = mapNormalizedBandToRawRect(normTop, normBottom, rawW, rawH, rotation)
+
+                val regionW = rawRect.width().coerceAtLeast(1)
+                val regionH = rawRect.height().coerceAtLeast(1)
+                var sample = 1
+                while (maxOf(regionW, regionH) / sample > 2600) sample *= 2
+
+                val decoded = runCatching {
+                    decoder.decodeRegion(
+                        rawRect,
+                        BitmapFactory.Options().apply {
+                            inSampleSize = sample
+                            inPreferredConfig = Bitmap.Config.ARGB_8888
+                        }
+                    )
+                }.getOrNull() ?: continue
+
+                val upright = if (rotation != 0f) {
+                    BarcodeImageEnhancer.rotateBitmap(decoded, rotation).also {
+                        recycleIfDistinct(decoded, it)
+                    }
+                } else {
+                    decoded
+                }
+                try {
+                    val fullBandRect = Rect(0, 0, upright.width, upright.height)
+                    val hit = scanStripExhaustive(scanner, upright, fullBandRect, mode, includeDeskew = true)
+                    if (hit.isNotEmpty()) return hit
+                } finally {
+                    if (!upright.isRecycled) upright.recycle()
+                }
+            }
+            emptyList()
+        } finally {
+            runCatching { decoder.recycle() }
+            scanner.close()
+        }
+    }
+
+    private suspend fun scanStripExhaustive(
+        scanner: BarcodeScanner,
+        source: Bitmap,
+        rect: Rect,
+        mode: ScanMode,
+        includeDeskew: Boolean
+    ): List<DetectedBarcodeInfo> {
+        val left = rect.left.coerceIn(0, source.width - 1)
+        val top = rect.top.coerceIn(0, source.height - 1)
+        val cropW = (rect.right - left).coerceIn(1, source.width - left)
+        val cropH = (rect.bottom - top).coerceIn(1, source.height - top)
+        if (cropW < 80 || cropH < 32) return emptyList()
+
+        val rawStrip = Bitmap.createBitmap(source, left, top, cropW, cropH)
+        val scaled = if (rawStrip.width < 1900) {
+            val factor = (2100f / rawStrip.width.coerceAtLeast(1)).coerceIn(1.15f, 2.5f)
+            Bitmap.createScaledBitmap(
+                rawStrip,
+                (rawStrip.width * factor).toInt().coerceAtLeast(1),
+                (rawStrip.height * factor).toInt().coerceAtLeast(1),
+                true
+            )
+        } else if (rawStrip.width > 2450) {
+            val factor = 2250f / rawStrip.width
+            Bitmap.createScaledBitmap(
+                rawStrip,
+                2250,
+                (rawStrip.height * factor).toInt().coerceAtLeast(1),
+                true
+            )
+        } else {
+            rawStrip
+        }
+        val padded = BarcodeImageEnhancer.addQuietZonePadding(scaled)
+
+        try {
+            // 1) Clean quiet-zone padded strip (ML Kit + ZXing)
+            decodeBothEngines(scanner, padded, mode).let { if (it.isNotEmpty()) return it }
+
+            // 2) Retinex illumination normalization (removes diagonal shadows/glare on laminated NID!)
+            val norm = BarcodeImageEnhancer.createIlluminationNormalizedBitmap(padded, contrastBoost = 1.5f)
+            try {
+                decodeBothEngines(scanner, norm, mode).let { if (it.isNotEmpty()) return it }
+
+                // 3) Sharpened normalized strip (pops open thin white gaps on soft/ink-bled PDF417!)
+                val normSharp = BarcodeImageEnhancer.createUnsharpMaskBitmap(norm, amount = 1.75f)
+                try {
+                    decodeBothEngines(scanner, normSharp, mode).let { if (it.isNotEmpty()) return it }
+
+                    // 4) Vertical stretch (helps low-row-height PDF417)
+                    val stretched = BarcodeImageEnhancer.stretchVertically(normSharp, factor = 1.38f)
+                    try {
+                        decodeBothEngines(scanner, stretched, mode).let { if (it.isNotEmpty()) return it }
+                    } finally {
+                        recycleIfDistinct(stretched, normSharp)
+                    }
+
+                    // 5) Small-angle deskew retries on normalized+sharpened strip (±1.5°, ±3°, ±5°)
+                    if (includeDeskew) {
+                        for (angle in listOf(-1.5f, 1.5f, -3.0f, 3.0f, -5.0f, 5.0f)) {
+                            val deskewed = BarcodeImageEnhancer.createDeskewedBitmap(normSharp, angle)
+                            try {
+                                decodeBothEngines(scanner, deskewed, mode).let { if (it.isNotEmpty()) return it }
+                            } finally {
+                                recycleIfDistinct(deskewed, normSharp)
+                            }
+                        }
+                    }
+
+                    // 6) Adaptive threshold tuned for ink bleed (t=6), balanced (t=12), and faint prints (t=19)
+                    for (t in listOf(6, 12, 19)) {
+                        val adaptive = BarcodeImageEnhancer.createAdaptiveThresholdBitmap(normSharp, tPercent = t)
+                        try {
+                            decodeBothEngines(scanner, adaptive, mode).let { if (it.isNotEmpty()) return it }
+                            if (includeDeskew && t == 6) {
+                                for (angle in listOf(-2.0f, 2.0f)) {
+                                    val dAdapt = BarcodeImageEnhancer.createDeskewedBitmap(adaptive, angle)
+                                    try {
+                                        decodeBothEngines(scanner, dAdapt, mode).let { if (it.isNotEmpty()) return it }
+                                    } finally {
+                                        recycleIfDistinct(dAdapt, adaptive)
+                                    }
+                                }
+                            }
+                        } finally {
+                            recycleIfDistinct(adaptive, normSharp)
+                        }
+                    }
+                } finally {
+                    recycleIfDistinct(normSharp, norm)
+                }
+            } finally {
+                recycleIfDistinct(norm, padded)
+            }
+
+            // 7) Raw high-contrast grayscale + adaptive fallback
+            val highContrast = BarcodeImageEnhancer.createHighContrastBitmap(padded, contrast = 1.75f, brightness = 8f)
+            try {
+                decodeBothEngines(scanner, highContrast, mode).let { if (it.isNotEmpty()) return it }
+            } finally {
+                recycleIfDistinct(highContrast, padded)
+            }
+
+            return emptyList()
+        } finally {
+            recycleIfDistinct(padded, scaled)
+            recycleIfDistinct(scaled, rawStrip)
+            recycleIfDistinct(rawStrip, source)
+        }
+    }
+
+    private suspend fun decodeBothEngines(
+        scanner: BarcodeScanner,
+        bitmap: Bitmap,
+        mode: ScanMode,
+        includeInverted: Boolean = false
+    ): List<DetectedBarcodeInfo> {
+        val mlKitHits = runCatching { processImage(scanner, InputImage.fromBitmap(bitmap, 0)) }
+            .getOrDefault(emptyList())
+        if (mlKitHits.isNotEmpty()) return mlKitHits
+
+        return runCatching { ZxingFallbackDecoder.decodeBitmap(bitmap, mode, includeInverted) }
+            .getOrDefault(emptyList())
+    }
+
+    private fun withRestoredBitmap(
+        src: Bitmap,
+        contrast: Float,
+        brightness: Float,
+        sharpen: Boolean
+    ): Bitmap {
+        val contrasted = BarcodeImageEnhancer.createHighContrastBitmap(src, contrast, brightness)
+        if (!sharpen) return contrasted
+        return BarcodeImageEnhancer.createUnsharpMaskBitmap(contrasted, amount = 1.5f).also {
+            recycleIfDistinct(contrasted, it)
+        }
+    }
+
+    private fun processImageBlocking(
+        scanner: BarcodeScanner,
+        bitmap: Bitmap,
+        timeoutMs: Long = 900L
+    ): List<DetectedBarcodeInfo> {
         return try {
             val task = scanner.process(InputImage.fromBitmap(bitmap, 0))
-            val barcodes = com.google.android.gms.tasks.Tasks.await(
-                task,
-                1400L,
-                java.util.concurrent.TimeUnit.MILLISECONDS
-            )
+            val barcodes = Tasks.await(task, timeoutMs, TimeUnit.MILLISECONDS)
             barcodes.mapNotNull { barcode ->
                 val raw = extractBarcodePayload(barcode) ?: return@mapNotNull null
                 val format = SmartContentClassifier.mapMlKitFormat(barcode.format)
@@ -302,59 +579,6 @@ class UniversalBarcodeScanner {
         } catch (_: Exception) {
             emptyList()
         }
-    }
-
-    private suspend fun scanHorizontalStrips(
-        scanner: BarcodeScanner,
-        bitmap: Bitmap
-    ): List<DetectedBarcodeInfo> {
-        val h = bitmap.height
-        val w = bitmap.width
-        // Back of BD NID typically places the dense PDF417 barcode in the bottom 45% (or middle/top when inverted)
-        val regions = listOf(
-            Rect(0, (h * 0.50f).toInt(), w, (h * 0.99f).toInt().coerceAtLeast(1)),
-            Rect(0, (h * 0.30f).toInt(), w, (h * 0.80f).toInt().coerceAtLeast(1)),
-            Rect(0, 0, w, (h * 0.52f).toInt().coerceAtLeast(1))
-        )
-        for (rect in regions) {
-            val cropH = (rect.bottom - rect.top).coerceAtLeast(1)
-            val strip = Bitmap.createBitmap(bitmap, rect.left, rect.top, w, cropH)
-            val upscaled = if (strip.width < 1700) {
-                val factor = (1900f / strip.width.coerceAtLeast(1)).coerceIn(1.2f, 2.2f)
-                Bitmap.createScaledBitmap(
-                    strip,
-                    (strip.width * factor).toInt().coerceAtLeast(1),
-                    (strip.height * factor).toInt().coerceAtLeast(1),
-                    true
-                )
-            } else {
-                strip
-            }
-            try {
-                val hit = processImage(scanner, InputImage.fromBitmap(upscaled, 0))
-                if (hit.isNotEmpty()) return hit
-
-                val contrast = createHighContrastBitmap(upscaled, contrast = 1.75f, brightness = 8f)
-                try {
-                    val hit2 = processImage(scanner, InputImage.fromBitmap(contrast, 0))
-                    if (hit2.isNotEmpty()) return hit2
-                } finally {
-                    if (!contrast.isRecycled) contrast.recycle()
-                }
-
-                val adaptive = createAdaptiveThresholdBitmap(upscaled)
-                try {
-                    val hit3 = processImage(scanner, InputImage.fromBitmap(adaptive, 0))
-                    if (hit3.isNotEmpty()) return hit3
-                } finally {
-                    if (!adaptive.isRecycled) adaptive.recycle()
-                }
-            } finally {
-                if (!upscaled.isRecycled && upscaled !== strip) upscaled.recycle()
-                if (!strip.isRecycled) strip.recycle()
-            }
-        }
-        return emptyList()
     }
 
     private suspend fun processImage(scanner: BarcodeScanner, inputImage: InputImage): List<DetectedBarcodeInfo> =
@@ -375,6 +599,45 @@ class UniversalBarcodeScanner {
                     cont.resumeWithException(e)
                 }
         }
+
+    private fun mapNormalizedBandToRawRect(
+        normTop: Float,
+        normBottom: Float,
+        rawW: Int,
+        rawH: Int,
+        exifRotation: Float
+    ): Rect {
+        return when (exifRotation.toInt()) {
+            90 -> Rect(
+                ((1f - normBottom) * rawW).toInt().coerceIn(0, rawW - 1),
+                0,
+                ((1f - normTop) * rawW).toInt().coerceIn(1, rawW),
+                rawH
+            )
+            180 -> Rect(
+                0,
+                ((1f - normBottom) * rawH).toInt().coerceIn(0, rawH - 1),
+                rawW,
+                ((1f - normTop) * rawH).toInt().coerceIn(1, rawH)
+            )
+            270 -> Rect(
+                (normTop * rawW).toInt().coerceIn(0, rawW - 1),
+                0,
+                (normBottom * rawW).toInt().coerceIn(1, rawW),
+                rawH
+            )
+            else -> Rect(
+                0,
+                (normTop * rawH).toInt().coerceIn(0, rawH - 1),
+                rawW,
+                (normBottom * rawH).toInt().coerceIn(1, rawH)
+            )
+        }
+    }
+
+    private fun recycleIfDistinct(target: Bitmap, keep: Bitmap) {
+        if (target !== keep && !target.isRecycled) target.recycle()
+    }
 
     companion object {
         /**
@@ -406,7 +669,19 @@ class UniversalBarcodeScanner {
             return barcode.displayValue?.takeIf { it.isNotBlank() }
         }
 
-        fun decodeOrientedBitmap(context: Context, uri: Uri, maxDim: Int = 2200): Bitmap? {
+        fun readExifRotationDegrees(context: Context, uri: Uri): Float {
+            return context.contentResolver.openInputStream(uri)?.use { stream ->
+                val exif = ExifInterface(stream)
+                when (exif.getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)) {
+                    ExifInterface.ORIENTATION_ROTATE_90 -> 90f
+                    ExifInterface.ORIENTATION_ROTATE_180 -> 180f
+                    ExifInterface.ORIENTATION_ROTATE_270 -> 270f
+                    else -> 0f
+                }
+            } ?: 0f
+        }
+
+        fun decodeOrientedBitmap(context: Context, uri: Uri, maxDim: Int = 2600): Bitmap? {
             val resolver = context.contentResolver
             val boundsOptions = BitmapFactory.Options().apply { inJustDecodeBounds = true }
             resolver.openInputStream(uri)?.use { stream ->
@@ -427,171 +702,30 @@ class UniversalBarcodeScanner {
                 BitmapFactory.decodeStream(stream, null, decodeOptions)
             } ?: return null
 
-            val rotationDegrees = resolver.openInputStream(uri)?.use { stream ->
-                val exif = ExifInterface(stream)
-                when (exif.getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)) {
-                    ExifInterface.ORIENTATION_ROTATE_90 -> 90f
-                    ExifInterface.ORIENTATION_ROTATE_180 -> 180f
-                    ExifInterface.ORIENTATION_ROTATE_270 -> 270f
-                    else -> 0f
-                }
-            } ?: 0f
-
+            val rotationDegrees = readExifRotationDegrees(context, uri)
             if (rotationDegrees == 0f) return rawBitmap
             val rotated = rotateBitmap(rawBitmap, rotationDegrees)
             if (rotated != rawBitmap && !rawBitmap.isRecycled) rawBitmap.recycle()
             return rotated
         }
 
-        fun rotateBitmap(source: Bitmap, degrees: Float): Bitmap {
-            if (degrees % 360f == 0f) return source
-            val matrix = Matrix().apply { postRotate(degrees) }
-            return Bitmap.createBitmap(source, 0, 0, source.width, source.height, matrix, true)
-        }
+        fun rotateBitmap(source: Bitmap, degrees: Float): Bitmap =
+            BarcodeImageEnhancer.rotateBitmap(source, degrees)
 
-        fun createHighContrastBitmap(src: Bitmap, contrast: Float = 1.65f, brightness: Float = 0f): Bitmap {
-            val out = Bitmap.createBitmap(src.width, src.height, Bitmap.Config.ARGB_8888)
-            val canvas = Canvas(out)
-            val paint = Paint(Paint.ANTI_ALIAS_FLAG)
-            val translate = (-0.5f * contrast + 0.5f) * 255f + brightness
-            val grayscale = ColorMatrix().apply { setSaturation(0f) }
-            val contrastMatrix = ColorMatrix(
-                floatArrayOf(
-                    contrast, 0f, 0f, 0f, translate,
-                    0f, contrast, 0f, 0f, translate,
-                    0f, 0f, contrast, 0f, translate,
-                    0f, 0f, 0f, 1f, 0f
-                )
-            )
-            grayscale.postConcat(contrastMatrix)
-            paint.colorFilter = ColorMatrixColorFilter(grayscale)
-            canvas.drawBitmap(src, 0f, 0f, paint)
-            return out
-        }
+        fun createHighContrastBitmap(src: Bitmap, contrast: Float = 1.65f, brightness: Float = 0f): Bitmap =
+            BarcodeImageEnhancer.createHighContrastBitmap(src, contrast, brightness)
 
-        /**
-         * Bradley-Roth integral-image local adaptive threshold (O(W*H)).
-         * Eliminates uneven glare, shadow, and plastic lamination reflections across dense PDF417 barcodes.
-         */
-        fun createAdaptiveThresholdBitmap(src: Bitmap, tPercent: Int = 12): Bitmap {
-            val w = src.width
-            val h = src.height
-            val pixels = IntArray(w * h)
-            src.getPixels(pixels, 0, w, 0, 0, w, h)
+        fun createAdaptiveThresholdBitmap(src: Bitmap, tPercent: Int = 12): Bitmap =
+            BarcodeImageEnhancer.createAdaptiveThresholdBitmap(src, tPercent)
 
-            val gray = IntArray(w * h)
-            for (i in pixels.indices) {
-                val p = pixels[i]
-                val r = (p shr 16) and 0xFF
-                val g = (p shr 8) and 0xFF
-                val b = p and 0xFF
-                gray[i] = (r * 299 + g * 587 + b * 114) / 1000
-            }
+        fun createCrispThresholdBitmap(src: Bitmap): Bitmap =
+            BarcodeImageEnhancer.createCrispThresholdBitmap(src)
 
-            val integral = LongArray(w * h)
-            for (y in 0 until h) {
-                var rowSum = 0L
-                val rowOffset = y * w
-                for (x in 0 until w) {
-                    rowSum += gray[rowOffset + x]
-                    integral[rowOffset + x] = if (y == 0) rowSum else integral[rowOffset - w + x] + rowSum
-                }
-            }
+        fun createInvertedBitmap(src: Bitmap): Bitmap =
+            BarcodeImageEnhancer.createInvertedBitmap(src)
 
-            val radius = (minOf(w, h) / 18).coerceIn(8, 28)
-            val factor = 100 - tPercent
-            for (y in 0 until h) {
-                val y1 = (y - radius).coerceAtLeast(0)
-                val y2 = (y + radius).coerceAtMost(h - 1)
-                val rowOffset = y * w
-                for (x in 0 until w) {
-                    val x1 = (x - radius).coerceAtLeast(0)
-                    val x2 = (x + radius).coerceAtMost(w - 1)
-                    val count = ((x2 - x1 + 1) * (y2 - y1 + 1)).toLong()
-                    var sum = integral[y2 * w + x2]
-                    if (y1 > 0) sum -= integral[(y1 - 1) * w + x2]
-                    if (x1 > 0) sum -= integral[y2 * w + (x1 - 1)]
-                    if (y1 > 0 && x1 > 0) sum += integral[(y1 - 1) * w + (x1 - 1)]
-                    pixels[rowOffset + x] = if (gray[rowOffset + x] * count * 100L <= sum * factor) {
-                        0xFF000000.toInt()
-                    } else {
-                        0xFFFFFFFF.toInt()
-                    }
-                }
-            }
-
-            val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-            out.setPixels(pixels, 0, w, 0, 0, w, h)
-            return out
-        }
-
-        fun createCrispThresholdBitmap(src: Bitmap): Bitmap {
-            // Compute average luminance on a downsampled pass for glare-resilient thresholding
-            val sampleW = src.width.coerceAtMost(120)
-            val sampleH = src.height.coerceAtMost(120)
-            val small = Bitmap.createScaledBitmap(src, sampleW, sampleH, false)
-            val samplePixels = IntArray(sampleW * sampleH)
-            small.getPixels(samplePixels, 0, sampleW, 0, 0, sampleW, sampleH)
-            if (!small.isRecycled && small !== src) small.recycle()
-
-            var lumSum = 0L
-            for (p in samplePixels) {
-                val r = (p shr 16) and 0xFF
-                val g = (p shr 8) and 0xFF
-                val b = p and 0xFF
-                lumSum += (r * 299 + g * 587 + b * 114) / 1000
-            }
-            val avgLum = (lumSum / samplePixels.size.coerceAtLeast(1)).toInt().coerceIn(85, 185)
-            val threshold = avgLum - 12
-
-            val w = src.width
-            val h = src.height
-            val pixels = IntArray(w * h)
-            src.getPixels(pixels, 0, w, 0, 0, w, h)
-            for (i in pixels.indices) {
-                val p = pixels[i]
-                val r = (p shr 16) and 0xFF
-                val g = (p shr 8) and 0xFF
-                val b = p and 0xFF
-                val lum = (r * 299 + g * 587 + b * 114) / 1000
-                pixels[i] = if (lum > threshold) 0xFFFFFFFF.toInt() else 0xFF000000.toInt()
-            }
-            val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-            out.setPixels(pixels, 0, w, 0, 0, w, h)
-            return out
-        }
-
-        fun createInvertedBitmap(src: Bitmap): Bitmap {
-            val out = Bitmap.createBitmap(src.width, src.height, Bitmap.Config.ARGB_8888)
-            val canvas = Canvas(out)
-            val paint = Paint(Paint.ANTI_ALIAS_FLAG)
-            val invertMatrix = ColorMatrix(
-                floatArrayOf(
-                    -1f, 0f, 0f, 0f, 255f,
-                    0f, -1f, 0f, 0f, 255f,
-                    0f, 0f, -1f, 0f, 255f,
-                    0f, 0f, 0f, 1f, 0f
-                )
-            )
-            paint.colorFilter = ColorMatrixColorFilter(invertMatrix)
-            canvas.drawBitmap(src, 0f, 0f, paint)
-            return out
-        }
-
-        fun createCenterZoomBitmap(src: Bitmap, fraction: Float = 0.62f): Bitmap {
-            val cropW = (src.width * fraction).toInt().coerceIn(100, src.width)
-            val cropH = (src.height * fraction).toInt().coerceIn(100, src.height)
-            val left = ((src.width - cropW) / 2).coerceIn(0, src.width - cropW)
-            val top = ((src.height - cropH) / 2).coerceIn(0, src.height - cropH)
-            val cropped = Bitmap.createBitmap(src, left, top, cropW, cropH)
-            val targetW = maxOf(cropW, 1280).coerceAtMost(2048)
-            val scale = targetW.toFloat() / cropW.coerceAtLeast(1)
-            val targetH = (cropH * scale).toInt().coerceAtLeast(1)
-            if (targetW == cropW) return cropped
-            val scaled = Bitmap.createScaledBitmap(cropped, targetW, targetH, true)
-            if (!cropped.isRecycled && cropped !== scaled) cropped.recycle()
-            return scaled
-        }
+        fun createCenterZoomBitmap(src: Bitmap, fraction: Float = 0.62f): Bitmap =
+            BarcodeImageEnhancer.createCenterZoomBitmap(src, fraction)
     }
 }
 

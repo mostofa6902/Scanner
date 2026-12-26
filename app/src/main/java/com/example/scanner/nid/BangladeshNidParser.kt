@@ -72,9 +72,11 @@ object BangladeshNidParser {
      */
     private fun stripBinaryBarcodeTags(raw: String): String {
         return raw
-            .replace(Regex("<FP>.*?</FP>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)), " ")
-            .replace(Regex("<ds>.*?</ds>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)), " ")
-            .replace(Regex("<F>.*?</F>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)), " ")
+            .replace(Regex("<FP\\s*>.*?(?:</FP\\s*>|$)", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)), " ")
+            .replace(Regex("<ds\\s*>.*?(?:</ds\\s*>|$)", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)), " ")
+            .replace(Regex("<F\\s*>.*?(?:</F\\s*>|$)", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)), " ")
+            .replace(Regex("<photo\\s*>.*?(?:</photo\\s*>|$)", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)), " ")
+            .replace(Regex("<sign\\s*>.*?(?:</sign\\s*>|$)", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)), " ")
     }
 
     /**
@@ -84,8 +86,10 @@ object BangladeshNidParser {
     fun sanitizeReadableBarcode(raw: String): String {
         if (raw.isBlank()) return ""
         return raw
-            .replace(Regex("<FP>.*?</FP>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)), "<FP>[binary omitted]</FP>")
-            .replace(Regex("<ds>.*?</ds>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)), "<ds>[signature omitted]</ds>")
+            .replace(Regex("<FP\\s*>.*?(?:</FP\\s*>|$)", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)), "<FP>[binary omitted]</FP>")
+            .replace(Regex("<ds\\s*>.*?(?:</ds\\s*>|$)", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)), "<ds>[signature omitted]</ds>")
+            .replace(Regex("<photo\\s*>.*?(?:</photo\\s*>|$)", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)), "<photo>[binary omitted]</photo>")
+            .replace(Regex("<sign\\s*>.*?(?:</sign\\s*>|$)", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)), "<sign>[binary omitted]</sign>")
             .replace(Regex("[\\u0000-\\u0008\\u000B\\u000C\\u000E-\\u001F\\uFFFD]"), " ")
             .replace(Regex(" {2,}"), " ")
             .trim()
@@ -238,31 +242,55 @@ object BangladeshNidParser {
         // Check Smart NID back-side TD1 MRZ lines
         val mrz = parseSmartNidMrz(ocrText)
 
-        val nidNumber = (
-            xmlPin?.let(::normalizeDigits)?.let(::formatNidFromRaw)?.takeIf { it.isNotBlank() }
+        val isRetailFormat = barcodeFormat.uppercase() in setOf(
+            "EAN-13", "EAN-8", "UPC-A", "UPC-E", "ITF", "CODABAR"
+        )
+        val hasNidMarker = looksLikeBangladeshNid(ocrText, sanitizedBarcode)
+        val isPlainNumericBarcode = ocrText.isBlank() &&
+            !hasNidMarker &&
+            sanitizedBarcode.trim().all { it.isDigit() || it == '-' || it == ' ' }
+
+        // Only extract standalone NID/DOB/etc. when it is not a plain retail product barcode
+        val allowNidExtraction = !(isRetailFormat && !hasNidMarker) && !isPlainNumericBarcode
+
+        val nidNumber = if (allowNidExtraction) {
+            (xmlPin?.let(::normalizeDigits)?.let(::formatNidFromRaw)?.takeIf { it.isNotBlank() }
                 ?: mrz.nidNumber.takeIf { it.isNotBlank() }
                 ?: extractNidNumber(combinedLines, normalizedJoined)
-            ).trim()
+                ).trim()
+        } else {
+            ""
+        }
 
-        val dob = (
-            xmlDob?.let(::normalizeDigits)?.let(::normalizeDobText)?.takeIf { it.isNotBlank() }
+        val dob = if (allowNidExtraction) {
+            (xmlDob?.let(::normalizeDigits)?.let(::normalizeDobText)?.takeIf { it.isNotBlank() }
                 ?: mrz.dateOfBirth.takeIf { it.isNotBlank() }
                 ?: extractDateOfBirth(combinedLines, normalizedJoined)
-            ).trim()
+                ).trim()
+        } else {
+            ""
+        }
 
-        val bloodGroup = (xmlBlood ?: extractBloodGroup(normalizedJoined)).trim()
-        val nameBangla = extractBanglaName(combinedLines).trim()
-        val nameEnglish = (
-            xmlName?.takeIf { it.isNotBlank() }
+        val bloodGroup = if (allowNidExtraction) (xmlBlood ?: extractBloodGroup(normalizedJoined)).trim() else ""
+        val nameBangla = if (allowNidExtraction) extractBanglaName(combinedLines).trim() else ""
+        val nameEnglish = if (allowNidExtraction) {
+            (xmlName?.takeIf { it.isNotBlank() }
                 ?: extractEnglishName(combinedLines).takeIf { it.isNotBlank() }
                 ?: mrz.nameEnglish
-            ).trim()
-        val fatherName = (xmlFather ?: extractParentName(combinedLines, isFather = true)).trim()
-        val motherName = (xmlMother ?: extractParentName(combinedLines, isFather = false)).trim()
-        val address = (xmlAddress ?: extractAddress(combinedLines)).trim()
+                ).trim()
+        } else {
+            ""
+        }
+        val fatherName = if (allowNidExtraction) (xmlFather ?: extractParentName(combinedLines, isFather = true)).trim() else ""
+        val motherName = if (allowNidExtraction) (xmlMother ?: extractParentName(combinedLines, isFather = false)).trim() else ""
+        val address = if (allowNidExtraction) (xmlAddress ?: extractAddress(combinedLines)).trim() else ""
 
         val upperJoined = normalizedJoined.uppercase()
+        val hasAnyNidField = nameEnglish.isNotBlank() || nameBangla.isNotBlank() ||
+            nidNumber.isNotBlank() || dob.isNotBlank() || fatherName.isNotBlank() || motherName.isNotBlank()
         val cardHint = when {
+            !allowNidExtraction && barcodeFormat.isNotBlank() -> "$barcodeFormat Payload"
+            !allowNidExtraction -> "Barcode / QR Payload"
             mrz.nidNumber.isNotBlank() || "I<BGD" in upperJoined.replace(" ", "") -> "Smart NID Card (Back)"
             nidNumber.replace(" ", "").length == 10 ||
                 "SMART" in upperJoined ||
@@ -270,7 +298,9 @@ object BangladeshNidParser {
             nidNumber.replace(" ", "").length in setOf(13, 17) ||
                 "ID NO" in upperJoined ||
                 "<PIN>" in upperJoined -> "National ID Card"
-            else -> "Bangladesh NID"
+            hasAnyNidField -> "Bangladesh NID"
+            barcodeFormat.isNotBlank() -> "$barcodeFormat Payload"
+            else -> "Barcode / QR Payload"
         }
 
         return BangladeshNidData(
@@ -291,11 +321,11 @@ object BangladeshNidParser {
 
     private fun extractXmlTag(text: String, tag: String): String? {
         if (text.isBlank()) return null
-        val closed = Regex("<$tag>(.*?)</$tag>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+        val closed = Regex("<$tag\\s*>(.*?)</$tag\\s*>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
             .find(text)?.groupValues?.getOrNull(1)?.trim()
         if (!closed.isNullOrBlank()) return closed
         // Handle truncated/unclosed XML tags in damaged PDF417 reads
-        val unclosed = Regex("<$tag>([^<]+)", RegexOption.IGNORE_CASE)
+        val unclosed = Regex("<$tag\\s*>([^<]+)", RegexOption.IGNORE_CASE)
             .find(text)?.groupValues?.getOrNull(1)?.trim()
         return unclosed?.takeIf { it.isNotBlank() }
     }
