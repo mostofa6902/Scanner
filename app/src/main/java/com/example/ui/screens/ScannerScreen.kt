@@ -26,10 +26,12 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Cameraswitch
+import androidx.compose.material.icons.filled.CenterFocusStrong
 import androidx.compose.material.icons.filled.FlashOff
 import androidx.compose.material.icons.filled.FlashOn
 import androidx.compose.material.icons.filled.PhotoLibrary
@@ -42,7 +44,9 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -63,17 +67,25 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.example.domain.model.ScannedCodeResult
 import com.example.localization.LocalAppStrings
 import com.example.scanner.barcode.ScanMode
 import com.example.ui.ScannerUiState
 import com.example.ui.components.CameraBarcodeScannerView
+import com.example.ui.components.CameraControlHandle
+import com.example.ui.components.FocusVisualState
+import com.example.ui.components.FocusVisualStatus
 import com.example.util.SmartActionHandler
 import kotlinx.coroutines.delay
 import java.util.Locale
+import kotlin.math.abs
 
 @Composable
 fun ScannerScreen(
@@ -86,6 +98,7 @@ fun ScannerScreen(
 ) {
     val strings = LocalAppStrings.current
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
 
     var hasCameraPermission by remember {
         mutableStateOf(
@@ -93,15 +106,34 @@ fun ScannerScreen(
                 PackageManager.PERMISSION_GRANTED
         )
     }
+
+    // Re-check camera permission when returning from system Settings
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                hasCameraPermission = ContextCompat.checkSelfPermission(
+                    context,
+                    Manifest.permission.CAMERA
+                ) == PackageManager.PERMISSION_GRANTED
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
     var torchEnabled by remember { mutableStateOf(false) }
     var useFrontCamera by remember { mutableStateOf(false) }
     var zoomRatio by remember { mutableFloatStateOf(1.0f) }
-    var focusTapOffset by remember { mutableStateOf<Offset?>(null) }
+    var focusState by remember { mutableStateOf<FocusVisualState?>(null) }
+    var cameraControl by remember { mutableStateOf(CameraControlHandle()) }
 
-    LaunchedEffect(focusTapOffset) {
-        if (focusTapOffset != null) {
-            delay(850L)
-            focusTapOffset = null
+    LaunchedEffect(focusState?.sequence, focusState?.status) {
+        val current = focusState ?: return@LaunchedEffect
+        if (current.status != FocusVisualStatus.FOCUSING) {
+            delay(if (current.status == FocusVisualStatus.LOCKED) 1050L else 1800L)
+            if (focusState?.sequence == current.sequence) {
+                focusState = null
+            }
         }
     }
 
@@ -128,7 +160,7 @@ fun ScannerScreen(
         initialValue = 0f,
         targetValue = 1f,
         animationSpec = infiniteRepeatable(
-            animation = tween(1500, easing = LinearEasing),
+            animation = tween(1400, easing = LinearEasing),
             repeatMode = RepeatMode.Reverse
         ),
         label = "laser"
@@ -144,10 +176,11 @@ fun ScannerScreen(
                 autoZoomEnabled = autoZoomEnabled,
                 isAnalysisPaused = uiState.activeResult != null || uiState.multiDetectedCodes.isNotEmpty(),
                 isScreenActive = isScreenActive,
-                usePerformanceMode = true,
+                usePerformanceMode = false,
                 onResultDetected = onBarcodeDetected,
                 onZoomRatioChanged = { zoomRatio = it },
-                onFocusTapped = { focusTapOffset = it }
+                onFocusStateChanged = { focusState = it },
+                onControlReady = { cameraControl = it }
             )
 
             val primaryColor = MaterialTheme.colorScheme.primary
@@ -156,14 +189,14 @@ fun ScannerScreen(
                     .fillMaxSize()
                     .graphicsLayer(compositingStrategy = CompositingStrategy.Offscreen)
             ) {
-                drawRect(Color.Black.copy(alpha = 0.50f))
+                drawRect(Color.Black.copy(alpha = 0.45f))
                 val boxWidth = if (uiState.scanMode == ScanMode.BARCODE_ONLY) {
-                    size.width * 0.86f
+                    size.width * 0.88f
                 } else {
-                    size.width * 0.72f
+                    size.width * 0.74f
                 }
                 val boxHeight = if (uiState.scanMode == ScanMode.BARCODE_ONLY) {
-                    boxWidth * 0.52f
+                    boxWidth * 0.50f
                 } else {
                     boxWidth
                 }
@@ -214,20 +247,35 @@ fun ScannerScreen(
                 )
             }
 
-            // Animated Tap-to-Focus Ring
+            // Animated Tap-to-Focus Ring with real AF lock color feedback
             AnimatedVisibility(
-                visible = focusTapOffset != null,
-                enter = fadeIn(tween(120)),
+                visible = focusState != null,
+                enter = fadeIn(tween(110)),
                 exit = fadeOut(tween(240))
             ) {
-                val tap = focusTapOffset
-                if (tap != null) {
+                val state = focusState
+                if (state != null) {
+                    val ringColor = when (state.status) {
+                        FocusVisualStatus.FOCUSING -> Color(0xFFFFD54F)
+                        FocusVisualStatus.LOCKED -> Color(0xFF2EE5A8)
+                        FocusVisualStatus.FAILED -> Color(0xFFFF6B6B)
+                    }
+                    val radiusDp = when (state.status) {
+                        FocusVisualStatus.FOCUSING -> 34.dp
+                        FocusVisualStatus.LOCKED -> 26.dp
+                        FocusVisualStatus.FAILED -> 30.dp
+                    }
                     Canvas(modifier = Modifier.fillMaxSize()) {
                         drawCircle(
-                            color = primaryColor,
-                            radius = 28.dp.toPx(),
-                            center = tap,
-                            style = Stroke(width = 2.5.dp.toPx())
+                            color = ringColor,
+                            radius = radiusDp.toPx(),
+                            center = state.offset,
+                            style = Stroke(width = 2.8.dp.toPx())
+                        )
+                        drawCircle(
+                            color = ringColor.copy(alpha = 0.7f),
+                            radius = 3.dp.toPx(),
+                            center = state.offset
                         )
                     }
                 }
@@ -293,11 +341,11 @@ fun ScannerScreen(
             ) {
                 Surface(
                     shape = CircleShape,
-                    color = Color.Black.copy(alpha = 0.55f)
+                    color = Color.Black.copy(alpha = 0.58f)
                 ) {
                     Row(
                         modifier = Modifier.padding(horizontal = 6.dp, vertical = 4.dp),
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(2.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         IconButton(
@@ -309,6 +357,17 @@ fun ScannerScreen(
                                 imageVector = if (torchEnabled) Icons.Default.FlashOn else Icons.Default.FlashOff,
                                 contentDescription = if (torchEnabled) strings.torchOn else strings.torchOff,
                                 tint = if (torchEnabled) MaterialTheme.colorScheme.primary else Color.White
+                            )
+                        }
+                        IconButton(
+                            onClick = { cameraControl.focusCenter() },
+                            enabled = hasCameraPermission && cameraControl.isReady,
+                            modifier = Modifier.testTag("scanner_refocus_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.CenterFocusStrong,
+                                contentDescription = strings.refocusButton,
+                                tint = Color.White
                             )
                         }
                         IconButton(
@@ -328,23 +387,9 @@ fun ScannerScreen(
                     }
                 }
 
-                if (zoomRatio > 1.05f) {
-                    Surface(
-                        shape = CircleShape,
-                        color = MaterialTheme.colorScheme.primary.copy(alpha = 0.9f)
-                    ) {
-                        Text(
-                            text = String.format(Locale.US, "%.1fx", zoomRatio),
-                            style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.onPrimary,
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
-                        )
-                    }
-                }
-
                 Surface(
                     shape = CircleShape,
-                    color = Color.Black.copy(alpha = 0.55f)
+                    color = Color.Black.copy(alpha = 0.58f)
                 ) {
                     IconButton(
                         onClick = {
@@ -399,21 +444,68 @@ fun ScannerScreen(
             }
         }
 
+        // Bottom Controls: Quick Zoom Pills + Focus Status Hint
         if (hasCameraPermission) {
-            Surface(
-                shape = CircleShape,
-                color = Color.Black.copy(alpha = 0.62f),
+            Column(
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
-                    .padding(bottom = 24.dp, start = 20.dp, end = 20.dp)
+                    .padding(bottom = 20.dp, start = 20.dp, end = 20.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                Text(
-                    text = strings.tapToFocusHint,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = Color.White,
-                    textAlign = TextAlign.Center,
-                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
-                )
+                Surface(
+                    shape = CircleShape,
+                    color = Color.Black.copy(alpha = 0.62f)
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                        horizontalArrangement = Arrangement.spacedBy(2.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        listOf(1.0f, 1.5f, 2.0f, 3.0f).forEach { preset ->
+                            val isActive = abs(zoomRatio - preset) < 0.2f
+                            TextButton(
+                                onClick = { cameraControl.setZoomRatio(preset) },
+                                modifier = Modifier.size(width = 52.dp, height = 48.dp)
+                            ) {
+                                Text(
+                                    text = if (preset == 1.0f || preset == 2.0f || preset == 3.0f) {
+                                        "${preset.toInt()}x"
+                                    } else {
+                                        String.format(Locale.US, "%.1fx", preset)
+                                    },
+                                    color = if (isActive) MaterialTheme.colorScheme.primary else Color.White,
+                                    fontWeight = if (isActive) FontWeight.Bold else FontWeight.Normal,
+                                    style = MaterialTheme.typography.labelMedium
+                                )
+                            }
+                        }
+                    }
+                }
+
+                val hintText = when (focusState?.status) {
+                    FocusVisualStatus.FOCUSING -> strings.focusingLabel
+                    FocusVisualStatus.LOCKED -> strings.focusLockedLabel
+                    FocusVisualStatus.FAILED -> strings.focusFailedHint
+                    null -> strings.tapToFocusHint
+                }
+                val hintBg = when (focusState?.status) {
+                    FocusVisualStatus.LOCKED -> Color(0xFF0A4733).copy(alpha = 0.90f)
+                    FocusVisualStatus.FAILED -> Color(0xFF6B2020).copy(alpha = 0.90f)
+                    else -> Color.Black.copy(alpha = 0.64f)
+                }
+                Surface(
+                    shape = CircleShape,
+                    color = hintBg
+                ) {
+                    Text(
+                        text = hintText,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = Color.White,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
+                    )
+                }
             }
         }
     }

@@ -90,14 +90,31 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.material.icons.filled.CenterFocusStrong
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.example.domain.model.BangladeshNidData
 import com.example.localization.LocalAppStrings
 import com.example.scanner.nid.ImagePerspectiveProcessor
 import com.example.ui.NidUiState
+import com.example.ui.components.CameraControlHandle
+import com.example.ui.components.FocusVisualState
+import com.example.ui.components.FocusVisualStatus
 import com.example.ui.components.NidCameraCaptureView
+import com.example.ui.components.NidCaptureResult
 import com.example.ui.theme.JetBrainsMonoFontFamily
 import com.example.ui.theme.NotoSansBengaliFontFamily
 import com.example.util.SmartActionHandler
+import kotlinx.coroutines.delay
+import kotlin.math.abs
 import kotlin.math.hypot
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -106,7 +123,7 @@ fun NidScannerScreen(
     uiState: NidUiState,
     isScreenActive: Boolean = true,
     onPickImageUri: (Uri) -> Unit,
-    onBitmapCaptured: (android.graphics.Bitmap, Boolean) -> Unit,
+    onCaptureResult: (NidCaptureResult) -> Unit,
     onToggleAutoScan: () -> Unit,
     onUpdateCropQuad: (ImagePerspectiveProcessor.CropQuad) -> Unit,
     onResetCrop: () -> Unit,
@@ -121,6 +138,7 @@ fun NidScannerScreen(
 ) {
     val strings = LocalAppStrings.current
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
 
     var hasCameraPermission by remember {
         mutableStateOf(
@@ -128,10 +146,37 @@ fun NidScannerScreen(
                 PackageManager.PERMISSION_GRANTED
         )
     }
+
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                hasCameraPermission = ContextCompat.checkSelfPermission(
+                    context,
+                    Manifest.permission.CAMERA
+                ) == PackageManager.PERMISSION_GRANTED
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
     var torchEnabled by remember { mutableStateOf(false) }
     var captureAction by remember { mutableStateOf<(() -> Unit)?>(null) }
     var showSaveConsentDialog by remember { mutableStateOf(false) }
     var autoDetectHighlight by remember { mutableStateOf(false) }
+    var zoomRatio by remember { mutableFloatStateOf(1.0f) }
+    var focusState by remember { mutableStateOf<FocusVisualState?>(null) }
+    var cameraControl by remember { mutableStateOf(CameraControlHandle()) }
+
+    LaunchedEffect(focusState?.sequence, focusState?.status) {
+        val current = focusState ?: return@LaunchedEffect
+        if (current.status != FocusVisualStatus.FOCUSING) {
+            delay(if (current.status == FocusVisualStatus.LOCKED) 1050L else 1800L)
+            if (focusState?.sequence == current.sequence) {
+                focusState = null
+            }
+        }
+    }
 
     val permissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
@@ -276,10 +321,13 @@ fun NidScannerScreen(
                                 autoScanEnabled = uiState.autoScanEnabled,
                                 isScreenActive = isScreenActive,
                                 onCaptureReady = { captureAction = it },
+                                onControlReady = { cameraControl = it },
+                                onZoomRatioChanged = { zoomRatio = it },
+                                onFocusStateChanged = { focusState = it },
                                 onAutoDetectHighlight = { autoDetectHighlight = it },
-                                onImageCaptured = { bmp, isAuto ->
+                                onImageCaptured = { capture ->
                                     autoDetectHighlight = false
-                                    onBitmapCaptured(bmp, isAuto)
+                                    onCaptureResult(capture)
                                 },
                                 onCaptureError = {
                                     autoDetectHighlight = false
@@ -302,7 +350,36 @@ fun NidScannerScreen(
                                 )
                             }
 
-                            // Top live status + Auto-Scan toggle + Torch
+                            // Animated Tap-to-Focus Ring
+                            androidx.compose.animation.AnimatedVisibility(
+                                visible = focusState != null,
+                                enter = fadeIn(tween(110)),
+                                exit = fadeOut(tween(240))
+                            ) {
+                                val state = focusState
+                                if (state != null) {
+                                    val ringColor = when (state.status) {
+                                        FocusVisualStatus.FOCUSING -> Color(0xFFFFD54F)
+                                        FocusVisualStatus.LOCKED -> Color(0xFF2EE5A8)
+                                        FocusVisualStatus.FAILED -> Color(0xFFFF6B6B)
+                                    }
+                                    Canvas(modifier = Modifier.fillMaxSize()) {
+                                        drawCircle(
+                                            color = ringColor,
+                                            radius = 28.dp.toPx(),
+                                            center = state.offset,
+                                            style = Stroke(width = 2.6.dp.toPx())
+                                        )
+                                        drawCircle(
+                                            color = ringColor.copy(alpha = 0.7f),
+                                            radius = 3.dp.toPx(),
+                                            center = state.offset
+                                        )
+                                    }
+                                }
+                            }
+
+                            // Top live status + Auto-Scan toggle + Focus + Torch
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -321,37 +398,87 @@ fun NidScannerScreen(
                                     shape = CircleShape,
                                     color = Color.Black.copy(alpha = 0.6f)
                                 ) {
-                                    IconButton(
-                                        onClick = { torchEnabled = !torchEnabled },
-                                        modifier = Modifier.testTag("nid_torch_button")
-                                    ) {
-                                        Icon(
-                                            imageVector = if (torchEnabled) Icons.Default.FlashOn else Icons.Default.FlashOff,
-                                            contentDescription = strings.torchOn,
-                                            tint = if (torchEnabled) MaterialTheme.colorScheme.primary else Color.White
-                                        )
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        IconButton(
+                                            onClick = { cameraControl.focusCenter() },
+                                            enabled = cameraControl.isReady,
+                                            modifier = Modifier.testTag("nid_refocus_button")
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Default.CenterFocusStrong,
+                                                contentDescription = strings.refocusButton,
+                                                tint = Color.White
+                                            )
+                                        }
+                                        IconButton(
+                                            onClick = { torchEnabled = !torchEnabled },
+                                            modifier = Modifier.testTag("nid_torch_button")
+                                        ) {
+                                            Icon(
+                                                imageVector = if (torchEnabled) Icons.Default.FlashOn else Icons.Default.FlashOff,
+                                                contentDescription = strings.torchOn,
+                                                tint = if (torchEnabled) MaterialTheme.colorScheme.primary else Color.White
+                                            )
+                                        }
                                     }
                                 }
                             }
 
-                            // Bottom live auto-scan banner
-                            Surface(
-                                shape = CircleShape,
-                                color = if (autoDetectHighlight) {
-                                    MaterialTheme.colorScheme.primary.copy(alpha = 0.92f)
-                                } else {
-                                    Color.Black.copy(alpha = 0.65f)
-                                },
+                            // Bottom zoom pills + live auto-scan / focus status banner
+                            Column(
                                 modifier = Modifier
                                     .align(Alignment.BottomCenter)
-                                    .padding(bottom = 10.dp, start = 14.dp, end = 14.dp)
+                                    .padding(bottom = 8.dp, start = 12.dp, end = 12.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
                             ) {
-                                Text(
-                                    text = if (autoDetectHighlight) strings.nidAutoScanDetected else strings.nidAutoScanReady,
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = if (autoDetectHighlight) MaterialTheme.colorScheme.onPrimary else Color.White,
-                                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp)
-                                )
+                                Surface(
+                                    shape = CircleShape,
+                                    color = Color.Black.copy(alpha = 0.58f)
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 4.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        listOf(1.0f, 1.5f, 2.0f).forEach { preset ->
+                                            val isActive = abs(zoomRatio - preset) < 0.2f
+                                            TextButton(
+                                                onClick = { cameraControl.setZoomRatio(preset) },
+                                                modifier = Modifier.size(width = 48.dp, height = 48.dp)
+                                            ) {
+                                                Text(
+                                                    text = if (preset == 1.5f) "1.5x" else "${preset.toInt()}x",
+                                                    color = if (isActive) MaterialTheme.colorScheme.primary else Color.White,
+                                                    fontWeight = if (isActive) FontWeight.Bold else FontWeight.Normal,
+                                                    style = MaterialTheme.typography.labelSmall
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+
+                                val bannerText = when {
+                                    autoDetectHighlight -> strings.nidAutoScanDetected
+                                    focusState?.status == FocusVisualStatus.FOCUSING -> strings.focusingLabel
+                                    focusState?.status == FocusVisualStatus.LOCKED -> strings.focusLockedLabel
+                                    focusState?.status == FocusVisualStatus.FAILED -> strings.focusFailedHint
+                                    else -> strings.tapToFocusNidHint
+                                }
+                                Surface(
+                                    shape = CircleShape,
+                                    color = when {
+                                        autoDetectHighlight -> MaterialTheme.colorScheme.primary.copy(alpha = 0.92f)
+                                        focusState?.status == FocusVisualStatus.LOCKED -> Color(0xFF0A4733).copy(alpha = 0.90f)
+                                        else -> Color.Black.copy(alpha = 0.65f)
+                                    }
+                                ) {
+                                    Text(
+                                        text = bannerText,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = if (autoDetectHighlight) MaterialTheme.colorScheme.onPrimary else Color.White,
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp)
+                                    )
+                                }
                             }
                         } else if (!hasCameraPermission) {
                             Column(
@@ -384,7 +511,12 @@ fun NidScannerScreen(
                     Button(
                         onClick = {
                             if (hasCameraPermission) {
-                                captureAction?.invoke()
+                                val action = captureAction
+                                if (action != null) {
+                                    action()
+                                } else {
+                                    onShowMessage(strings.cameraInitializing)
+                                }
                             } else {
                                 permissionLauncher.launch(Manifest.permission.CAMERA)
                             }

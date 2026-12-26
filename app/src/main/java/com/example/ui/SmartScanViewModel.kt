@@ -57,7 +57,9 @@ data class NidUiState(
     val isDownloadingPack: Boolean = false,
     val packDownloadProgress: Float = 0f,
     val packError: String? = null,
-    val nidSavedNotice: Boolean = false
+    val nidSavedNotice: Boolean = false,
+    val preDecodedBarcodeText: String = "",
+    val preDecodedBarcodeFormat: String = ""
 )
 
 class SmartScanViewModel(application: Application) : AndroidViewModel(application) {
@@ -237,13 +239,18 @@ class SmartScanViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
-    fun setNidSourceBitmap(bitmap: Bitmap, autoExtract: Boolean = false) {
+    fun setNidSourceBitmap(
+        bitmap: Bitmap,
+        autoExtract: Boolean = false,
+        preDecodedBarcodeText: String = "",
+        preDecodedBarcodeFormat: String = ""
+    ) {
         val initialQuad = if (autoExtract) {
             ImagePerspectiveProcessor.CropQuad(
-                topLeft = PointF(0.01f, 0.01f),
-                topRight = PointF(0.99f, 0.01f),
-                bottomRight = PointF(0.99f, 0.99f),
-                bottomLeft = PointF(0.01f, 0.99f)
+                topLeft = PointF(0.0f, 0.0f),
+                topRight = PointF(1.0f, 0.0f),
+                bottomRight = PointF(1.0f, 1.0f),
+                bottomLeft = PointF(0.0f, 1.0f)
             )
         } else {
             ImagePerspectiveProcessor.CropQuad()
@@ -253,7 +260,9 @@ class SmartScanViewModel(application: Application) : AndroidViewModel(applicatio
                 sourceBitmap = bitmap,
                 cropQuad = initialQuad,
                 nidData = null,
-                nidSavedNotice = false
+                nidSavedNotice = false,
+                preDecodedBarcodeText = preDecodedBarcodeText,
+                preDecodedBarcodeFormat = preDecodedBarcodeFormat
             )
         }
         if (autoExtract) {
@@ -297,32 +306,41 @@ class SmartScanViewModel(application: Application) : AndroidViewModel(applicatio
             it.copy(
                 sourceBitmap = null,
                 nidData = null,
-                nidSavedNotice = false
+                nidSavedNotice = false,
+                preDecodedBarcodeText = "",
+                preDecodedBarcodeFormat = ""
             )
         }
     }
 
     fun runNidExtraction() {
-        val source = _nidState.value.sourceBitmap ?: return
-        val quad = _nidState.value.cropQuad
-        val enhance = _nidState.value.enhanceEnabled
+        val state = _nidState.value
+        val source = state.sourceBitmap ?: return
+        val quad = state.cropQuad
+        val enhance = state.enhanceEnabled
+        val liveBarcode = state.preDecodedBarcodeText
+        val liveBarcodeFormat = state.preDecodedBarcodeFormat
 
         viewModelScope.launch {
             _nidState.update { it.copy(isProcessing = true, nidSavedNotice = false) }
             try {
                 val output = withContext(Dispatchers.Default) {
-                    val warped = ImagePerspectiveProcessor.warpPerspective(source, quad)
-                    val target = if (enhance) {
-                        ImagePerspectiveProcessor.enhanceForOcr(warped).also {
-                            if (!warped.isRecycled && warped !== it) warped.recycle()
-                        }
+                    val warped = if (quad.isFullFrame()) {
+                        source
                     } else {
-                        warped
+                        ImagePerspectiveProcessor.warpPerspective(source, quad)
                     }
                     try {
-                        ocrEngine.analyzeNidCard(target, barcodeScanner)
+                        // Pass clean un-enhanced bitmap so barcodes stay sharp & OCR enhances at most once
+                        ocrEngine.analyzeNidCard(
+                            rawCardBitmap = warped,
+                            barcodeScanner = barcodeScanner,
+                            enhanceForOcr = enhance,
+                            preDecodedBarcodeText = liveBarcode,
+                            preDecodedBarcodeFormat = liveBarcodeFormat
+                        )
                     } finally {
-                        if (!target.isRecycled) target.recycle()
+                        if (warped !== source && !warped.isRecycled) warped.recycle()
                     }
                 }
                 val prefs = preferences.value

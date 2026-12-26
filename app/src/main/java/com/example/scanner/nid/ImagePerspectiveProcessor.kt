@@ -53,8 +53,8 @@ object ImagePerspectiveProcessor {
         val leftHeight = hypot(blX - tlX, blY - tlY)
         val rightHeight = hypot(brX - trX, brY - trY)
 
-        val targetW = maxOf(topWidth, bottomWidth).roundToInt().coerceIn(320, 1800)
-        val targetH = maxOf(leftHeight, rightHeight).roundToInt().coerceIn(200, 1400)
+        val targetW = maxOf(topWidth, bottomWidth).roundToInt().coerceIn(320, 2000)
+        val targetH = maxOf(leftHeight, rightHeight).roundToInt().coerceIn(200, 1600)
 
         val srcPoints = floatArrayOf(tlX, tlY, trX, trY, brX, brY, blX, blY)
         val dstPoints = floatArrayOf(
@@ -78,17 +78,17 @@ object ImagePerspectiveProcessor {
     }
 
     /**
-     * Enhances card legibility for OCR by stretching local luminance contrast and reducing
-     * color glare from laminated paper NIDs or holographic Smart NID cards.
+     * Gentle single-pass luminance enhancement for laminated paper NIDs and holographic Smart Cards.
+     * Tuned so thin Bengali matras and dense PDF417 bars stay sharp and unbroken.
      */
     fun enhanceForOcr(source: Bitmap): Bitmap {
         val output = Bitmap.createBitmap(source.width, source.height, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(output)
-        val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
 
-        val contrast = 1.48f
-        val brightness = -18f
-        val satMatrix = ColorMatrix().apply { setSaturation(0.15f) }
+        val contrast = 1.32f
+        val brightness = -10f
+        val satMatrix = ColorMatrix().apply { setSaturation(0.10f) }
         val contrastMatrix = ColorMatrix(
             floatArrayOf(
                 contrast, 0f, 0f, 0f, brightness,

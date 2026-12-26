@@ -152,13 +152,21 @@ fun SmartScanRootApp(viewModel: SmartScanViewModel) {
     val navigateTab: (AppRoute) -> Unit = { destination ->
         if (destination is AppRoute.Scanner) {
             viewModel.setScanMode(ScanMode.ALL)
-        }
-        navController.navigate(destination) {
-            popUpTo(navController.graph.findStartDestination().id) {
-                saveState = true
+            navController.navigate(AppRoute.Scanner(ScanMode.ALL.name)) {
+                popUpTo(navController.graph.findStartDestination().id) {
+                    saveState = true
+                }
+                launchSingleTop = true
+                restoreState = false
             }
-            launchSingleTop = true
-            restoreState = true
+        } else {
+            navController.navigate(destination) {
+                popUpTo(navController.graph.findStartDestination().id) {
+                    saveState = true
+                }
+                launchSingleTop = true
+                restoreState = true
+            }
         }
     }
 
@@ -278,8 +286,13 @@ fun SmartScanRootApp(viewModel: SmartScanViewModel) {
                                 uiState = nidState,
                                 isScreenActive = isNidActive,
                                 onPickImageUri = viewModel::loadNidFromUri,
-                                onBitmapCaptured = { bmp, isAuto ->
-                                    viewModel.setNidSourceBitmap(bmp, autoExtract = isAuto)
+                                onCaptureResult = { capture ->
+                                    viewModel.setNidSourceBitmap(
+                                        bitmap = capture.bitmap,
+                                        autoExtract = capture.isAutoCapture,
+                                        preDecodedBarcodeText = capture.preDecodedBarcodeText,
+                                        preDecodedBarcodeFormat = capture.preDecodedBarcodeFormat
+                                    )
                                 },
                                 onToggleAutoScan = viewModel::toggleNidAutoScan,
                                 onUpdateCropQuad = viewModel::updateNidCropQuad,

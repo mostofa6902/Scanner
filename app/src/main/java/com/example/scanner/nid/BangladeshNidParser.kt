@@ -3,9 +3,8 @@ package com.example.scanner.nid
 import com.example.domain.model.BangladeshNidData
 
 /**
- * High-accuracy parser for Bangladesh Old/Laminated NID and Smart NID cards (front & back).
- * Handles Bengali/English OCR output, common OCR digit/character confusions, missing colons,
- * Bengali visarga (ঃ) separators, and XML/tagged PDF417 barcode payloads.
+ * High-accuracy parser for Bangladesh Old/Laminated NID, Smart NID cards (front & back),
+ * Smart NID TD1 MRZ zones, E-NID / online PDF printouts, and XML/key-value PDF417 barcodes.
  */
 object BangladeshNidParser {
 
@@ -27,6 +26,11 @@ object BangladeshNidParser {
         "অক্টোবর" to "Oct",
         "নভেম্বর" to "Nov",
         "ডিসেম্বর" to "Dec"
+    )
+
+    private val monthNamesShort = listOf(
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+        "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"
     )
 
     fun normalizeDigits(input: String): String {
@@ -62,24 +66,50 @@ object BangladeshNidParser {
     }
 
     /**
+     * Strips binary/signature tags (<FP>, <ds>) from legacy BD NID PDF417 payloads so garbage bytes
+     * do not pollute name, parent, or address regex extraction.
+     */
+    private fun stripBinaryBarcodeTags(raw: String): String {
+        return raw
+            .replace(Regex("<FP>.*?</FP>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)), " ")
+            .replace(Regex("<ds>.*?</ds>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)), " ")
+            .replace(Regex("<F>.*?</F>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)), " ")
+    }
+
+    /**
      * Fast check used by live camera ImageAnalysis to detect whether a Bangladesh NID or Smart Card
-     * is currently visible in the camera frame so auto-capture can start immediately.
+     * (front OR back, old laminated OR Smart Card) is currently visible in the camera frame.
      */
     fun looksLikeBangladeshNid(ocrText: String, barcodeText: String = ""): Boolean {
         val upper = normalizeDigits("$ocrText\n$barcodeText").uppercase()
-        if (barcodeText.isNotBlank() && ("<PIN>" in upper || ("NID" in upper && "DOB" in upper))) {
+        if (barcodeText.isNotBlank()) {
+            val bcUpper = barcodeText.uppercase()
+            if ("<PIN>" in bcUpper || "<NAME>" in bcUpper || "<DOB>" in bcUpper ||
+                ("NID" in bcUpper && "DOB" in bcUpper) ||
+                "I<BGD" in bcUpper
+            ) {
+                return true
+            }
+        }
+        // Smart NID back side ICAO TD1 MRZ line
+        if (Regex("I<BGD\\d{6,}").containsMatchIn(upper.replace(" ", ""))) {
             return true
         }
         var score = 0
         val strongMarkers = listOf(
             "NATIONAL ID", "IDENTITY CARD", "BANGLADESH", "PEOPLE'S REPUBLIC",
-            "NID NO", "ID NO", "DATE OF BIRTH", "BLOOD GROUP",
-            "জাতীয় পরিচয়", "গণপ্রজাতন্ত্রী", "বাংলাদেশ সরকার", "জন্ম তারিখ", "রক্তের গ্রুপ"
+            "NID NO", "ID NO", "DATE OF BIRTH", "BLOOD GROUP", "PLACE OF BIRTH",
+            "ISSUE DATE", "SMART NID", "ELECTION COMMISSION",
+            "জাতীয় পরিচয়", "জাতীয় পরিচয়", "গণপ্রজাতন্ত্রী", "বাংলাদেশ সরকার",
+            "জন্ম তারিখ", "রক্তের গ্রুপ", "জন্মস্থান", "প্রদানের তারিখ", "পরিচয়পত্র", "পরিচয়পত্র"
         )
         for (marker in strongMarkers) {
             if (marker in upper) score += 2
         }
-        val weakMarkers = listOf("NAME", "FATHER", "MOTHER", "ADDRESS", "নাম", "পিতা", "মাতা", "ঠিকানা")
+        val weakMarkers = listOf(
+            "NAME", "FATHER", "MOTHER", "ADDRESS", "HOLDING", "POST OFFICE",
+            "নাম", "পিতা", "মাতা", "স্বামী", "ঠিকানা", "বাসা", "গ্রাম", "ডাকঘর", "উপজেলা", "জেলা"
+        )
         for (marker in weakMarkers) {
             if (marker in upper) score += 1
         }
@@ -89,12 +119,83 @@ object BangladeshNidParser {
         return score >= 4
     }
 
+    private data class MrzParsed(
+        val nidNumber: String = "",
+        val dateOfBirth: String = "",
+        val nameEnglish: String = ""
+    )
+
+    /**
+     * Parses visibly printed ICAO 9303 TD1 3-line MRZ on the back of Bangladesh Smart NID cards.
+     * Example:
+     *   I<BGD123456789<0<<<<<<<<<<<<<<
+     *   9408145M3001012BGD<<<<<<<<<<<8
+     *   RAHMAN<<TARIQUR<<<<<<<<<<<<<<<
+     */
+    private fun parseSmartNidMrz(ocrText: String): MrzParsed {
+        val compactLines = ocrText.lines()
+            .map { it.trim().uppercase().replace(" ", "") }
+            .filter { it.length >= 16 }
+
+        var nid = ""
+        var dob = ""
+        var name = ""
+
+        for (i in compactLines.indices) {
+            val line = compactLines[i]
+            if (line.startsWith("I<BGD") || line.startsWith("1<BGD") || line.startsWith("I<8GD")) {
+                // Line 1: I<BGD + 9 digits + '<' or digit + check digit
+                val afterCountry = line.substring(5)
+                val rawDoc = afterCountry.takeWhile { it != '<' || nid.length < 10 }
+                val digits = fixOcrDigitsInNumericToken(afterCountry.replace("<", "")).filter { it.isDigit() }
+                if (digits.length >= 10) {
+                    nid = formatNidDigits(digits.take(10))
+                } else if (rawDoc.filter { it.isDigit() }.length >= 9) {
+                    nid = digits
+                }
+
+                // Line 2: YYMMDD...
+                val line2 = compactLines.getOrNull(i + 1)
+                if (line2 != null && line2.length >= 7) {
+                    val yyMmDd = fixOcrDigitsInNumericToken(line2.take(6))
+                    if (yyMmDd.length == 6 && yyMmDd.all { it.isDigit() }) {
+                        val yy = yyMmDd.substring(0, 2).toInt()
+                        val mm = yyMmDd.substring(2, 4).toInt()
+                        val dd = yyMmDd.substring(4, 6).toInt()
+                        if (mm in 1..12 && dd in 1..31) {
+                            val year = if (yy <= 29) 2000 + yy else 1900 + yy
+                            dob = "${dd.toString().padStart(2, '0')} ${monthNamesShort[mm - 1]} $year"
+                        }
+                    }
+                }
+
+                // Line 3: SURNAME<<GIVEN<NAMES<<<<
+                val line3 = compactLines.getOrNull(i + 2)
+                if (line3 != null && line3.contains("<<")) {
+                    val parts = line3.split("<<", limit = 2)
+                    val surname = parts.getOrNull(0)?.replace("<", " ")?.trim().orEmpty()
+                    val given = parts.getOrNull(1)?.replace("<", " ")?.trim().orEmpty()
+                    val combined = listOf(given, surname)
+                        .filter { it.isNotBlank() }
+                        .joinToString(" ")
+                        .replace(Regex("\\s+"), " ")
+                    if (combined.length >= 3 && combined.all { it.isLetter() || it == ' ' || it == '.' }) {
+                        name = combined
+                    }
+                }
+                break
+            }
+        }
+        return MrzParsed(nidNumber = nid, dateOfBirth = dob, nameEnglish = name)
+    }
+
     fun parse(
         ocrText: String,
         barcodeText: String = "",
         barcodeFormat: String = ""
     ): BangladeshNidData {
-        val combinedLines = (ocrText.lines() + barcodeText.lines())
+        val sanitizedBarcode = stripBinaryBarcodeTags(barcodeText)
+        val combinedLines = (ocrText.lines() + sanitizedBarcode.lines())
             .map(::normalizeLabelLine)
             .filter { it.isNotBlank() }
 
@@ -102,37 +203,56 @@ object BangladeshNidParser {
         val normalizedJoined = normalizeDigits(joined)
 
         // Check XML/tagged PDF417 barcode payload (<pin>...</pin>, <name>...</name>, NM:, etc.)
-        val xmlPin = extractXmlTag(barcodeText, "pin") ?: extractXmlTag(barcodeText, "nid")
-            ?: extractKeyedToken(barcodeText, listOf("PIN", "NID"))
-        val xmlName = extractXmlTag(barcodeText, "name")
-            ?: extractKeyedToken(barcodeText, listOf("NM"))
-        val xmlDob = extractXmlTag(barcodeText, "DOB") ?: extractXmlTag(barcodeText, "dob")
-            ?: extractKeyedToken(barcodeText, listOf("DB", "DOB"))
-        val xmlFather = extractXmlTag(barcodeText, "father")
-            ?: extractKeyedToken(barcodeText, listOf("FN"))
-        val xmlMother = extractXmlTag(barcodeText, "mother")
-            ?: extractKeyedToken(barcodeText, listOf("MN"))
-        val xmlAddress = extractXmlTag(barcodeText, "address")
-            ?: extractKeyedToken(barcodeText, listOf("AD"))
-        val xmlBlood = extractXmlTag(barcodeText, "blood")
-            ?: extractKeyedToken(barcodeText, listOf("BG"))
+        val xmlPin = extractXmlTag(sanitizedBarcode, "pin") ?: extractXmlTag(sanitizedBarcode, "nid")
+            ?: extractKeyedToken(sanitizedBarcode, listOf("PIN", "NID", "ID"))
+        val xmlName = extractXmlTag(sanitizedBarcode, "name")
+            ?: extractKeyedToken(sanitizedBarcode, listOf("NM", "NAME"))
+        val xmlDob = extractXmlTag(sanitizedBarcode, "DOB") ?: extractXmlTag(sanitizedBarcode, "dob")
+            ?: extractKeyedToken(sanitizedBarcode, listOf("DB", "DOB"))
+        val xmlFather = extractXmlTag(sanitizedBarcode, "father")
+            ?: extractKeyedToken(sanitizedBarcode, listOf("FN", "FATHER"))
+        val xmlMother = extractXmlTag(sanitizedBarcode, "mother")
+            ?: extractKeyedToken(sanitizedBarcode, listOf("MN", "MOTHER"))
+        val xmlAddress = extractXmlTag(sanitizedBarcode, "address")
+            ?: extractKeyedToken(sanitizedBarcode, listOf("AD", "ADDRESS"))
+        val xmlBlood = extractXmlTag(sanitizedBarcode, "blood")
+            ?: extractKeyedToken(sanitizedBarcode, listOf("BG", "BLOOD"))
 
-        val nidNumber = (xmlPin?.let(::normalizeDigits)?.let(::formatNidFromRaw)
-            ?: extractNidNumber(combinedLines, normalizedJoined)).trim()
-        val dob = (xmlDob?.let(::normalizeDigits) ?: extractDateOfBirth(combinedLines, normalizedJoined)).trim()
+        // Check Smart NID back-side TD1 MRZ lines
+        val mrz = parseSmartNidMrz(ocrText)
+
+        val nidNumber = (
+            xmlPin?.let(::normalizeDigits)?.let(::formatNidFromRaw)?.takeIf { it.isNotBlank() }
+                ?: mrz.nidNumber.takeIf { it.isNotBlank() }
+                ?: extractNidNumber(combinedLines, normalizedJoined)
+            ).trim()
+
+        val dob = (
+            xmlDob?.let(::normalizeDigits)?.let(::normalizeDobText)?.takeIf { it.isNotBlank() }
+                ?: mrz.dateOfBirth.takeIf { it.isNotBlank() }
+                ?: extractDateOfBirth(combinedLines, normalizedJoined)
+            ).trim()
+
         val bloodGroup = (xmlBlood ?: extractBloodGroup(normalizedJoined)).trim()
         val nameBangla = extractBanglaName(combinedLines).trim()
-        val nameEnglish = (xmlName ?: extractEnglishName(combinedLines)).trim()
+        val nameEnglish = (
+            xmlName?.takeIf { it.isNotBlank() }
+                ?: extractEnglishName(combinedLines).takeIf { it.isNotBlank() }
+                ?: mrz.nameEnglish
+            ).trim()
         val fatherName = (xmlFather ?: extractParentName(combinedLines, isFather = true)).trim()
         val motherName = (xmlMother ?: extractParentName(combinedLines, isFather = false)).trim()
         val address = (xmlAddress ?: extractAddress(combinedLines)).trim()
 
+        val upperJoined = normalizedJoined.uppercase()
         val cardHint = when {
+            mrz.nidNumber.isNotBlank() || "I<BGD" in upperJoined.replace(" ", "") -> "Smart NID Card (Back)"
             nidNumber.replace(" ", "").length == 10 ||
-                "SMART" in normalizedJoined.uppercase() ||
-                "NID NO" in normalizedJoined.uppercase() -> "Smart NID Card"
+                "SMART" in upperJoined ||
+                "NID NO" in upperJoined -> "Smart NID Card"
             nidNumber.replace(" ", "").length in setOf(13, 17) ||
-                "ID NO" in normalizedJoined.uppercase() -> "National ID Card"
+                "ID NO" in upperJoined ||
+                "<PIN>" in upperJoined -> "National ID Card"
             else -> "Bangladesh NID"
         }
 
@@ -154,8 +274,13 @@ object BangladeshNidParser {
 
     private fun extractXmlTag(text: String, tag: String): String? {
         if (text.isBlank()) return null
-        val regex = Regex("<$tag>(.*?)</$tag>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
-        return regex.find(text)?.groupValues?.getOrNull(1)?.trim()?.takeIf { it.isNotBlank() }
+        val closed = Regex("<$tag>(.*?)</$tag>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+            .find(text)?.groupValues?.getOrNull(1)?.trim()
+        if (!closed.isNullOrBlank()) return closed
+        // Handle truncated/unclosed XML tags in damaged PDF417 reads
+        val unclosed = Regex("<$tag>([^<]+)", RegexOption.IGNORE_CASE)
+            .find(text)?.groupValues?.getOrNull(1)?.trim()
+        return unclosed?.takeIf { it.isNotBlank() }
     }
 
     private fun extractKeyedToken(text: String, keys: List<String>): String? {
@@ -179,11 +304,10 @@ object BangladeshNidParser {
 
     private fun extractNidNumber(lines: List<String>, normalizedJoined: String): String {
         val labelRegex = Regex(
-            "(?:NID\\s*No\\.?|ID\\s*NO\\.?|NID|এনআইডি|পরিচয়পত্র\\s*নং|পরিচয়পত্র\\s*নং|নম্বর)\\s*[:\\-]?\\s*([A-Za-z0-9০-৯\\s\\-]{0,24})$",
+            "(?:NID\\s*No\\.?|ID\\s*NO\\.?|NID|এনআইডি|জাতীয়\\s*পরিচয়\\s*নম্বর|জাতীয়\\s*পরিচয়\\s*নম্বর|পরিচয়পত্র\\s*নং|পরিচয়পত্র\\s*নং|নম্বর|PIN)\\s*[:\\-\\.]?\\s*([A-Za-z0-9০-৯\\s\\-]{0,28})",
             RegexOption.IGNORE_CASE
         )
 
-        // Check label line and adjacent line
         for (i in lines.indices) {
             val lineNorm = normalizeDigits(lines[i])
             val match = labelRegex.find(lineNorm)
@@ -223,10 +347,11 @@ object BangladeshNidParser {
 
     private fun extractDateOfBirth(lines: List<String>, normalizedJoined: String): String {
         val monthRegex = Regex(
-            "\\b([0-9OIlS]{1,2}[\\s\\-/]+(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)[a-z]*[\\s,\\-/]+[0-9OIl]{4})\\b",
+            "\\b([0-9OIlS]{1,2}[\\s\\-/]*(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)[a-z]*[\\s,\\-/]*[0-9OIl]{4})\\b",
             RegexOption.IGNORE_CASE
         )
         val numericRegex = Regex("\\b([0-9OIl]{1,2}[/\\-.][0-9OIl]{1,2}[/\\-.](?:19|20)[0-9OIl]{2})\\b")
+        val isoRegex = Regex("\\b((?:19|20)\\d{2}[/\\-.]\\d{1,2}[/\\-.]\\d{1,2})\\b")
 
         for (i in lines.indices) {
             val lineNorm = normalizeDigits(lines[i])
@@ -237,24 +362,43 @@ object BangladeshNidParser {
                 val window = listOfNotNull(lineNorm, lines.getOrNull(i + 1)?.let(::normalizeDigits)).joinToString(" ")
                 monthRegex.find(window)?.groupValues?.getOrNull(1)?.let { return normalizeDobText(it) }
                 numericRegex.find(window)?.groupValues?.getOrNull(1)?.let { return normalizeDobText(it) }
+                isoRegex.find(window)?.groupValues?.getOrNull(1)?.let { return normalizeDobText(it) }
                 parseBengaliDate(window)?.let { return it }
             }
         }
 
         monthRegex.find(normalizedJoined)?.groupValues?.getOrNull(1)?.let { return normalizeDobText(it) }
         numericRegex.find(normalizedJoined)?.groupValues?.getOrNull(1)?.let { return normalizeDobText(it) }
+        isoRegex.find(normalizedJoined)?.groupValues?.getOrNull(1)?.let { return normalizeDobText(it) }
         return parseBengaliDate(normalizedJoined).orEmpty()
     }
 
     private fun normalizeDobText(raw: String): String {
-        val parts = raw.trim().split(Regex("\\s+"))
-        if (parts.size == 3 && parts[1].any { it.isLetter() }) {
-            val day = fixOcrDigitsInNumericToken(parts[0]).filter { it.isDigit() }.padStart(2, '0')
-            val month = parts[1].replace(",", "").take(3).lowercase().replaceFirstChar { it.uppercase() }
-            val year = fixOcrDigitsInNumericToken(parts[2]).filter { it.isDigit() }
-            return "$day $month $year".trim()
+        val trimmed = raw.trim()
+        // Handle compact "14Aug1994" or "14-Aug-1994" or "14 Aug 1994"
+        val compactMatch = Regex(
+            "^([0-9OIlS]{1,2})[\\s\\-/]*(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)[a-z]*[\\s,\\-/]*([0-9OIl]{4})$",
+            RegexOption.IGNORE_CASE
+        ).find(trimmed)
+        if (compactMatch != null) {
+            val day = fixOcrDigitsInNumericToken(compactMatch.groupValues[1]).filter { it.isDigit() }.padStart(2, '0')
+            val month = compactMatch.groupValues[2].take(3).lowercase().replaceFirstChar { it.uppercase() }
+            val year = fixOcrDigitsInNumericToken(compactMatch.groupValues[3]).filter { it.isDigit() }
+            return "$day $month $year"
         }
-        return fixOcrDigitsInNumericToken(raw).trim()
+
+        // Handle ISO YYYY-MM-DD
+        val isoMatch = Regex("^((?:19|20)\\d{2})[/\\-.](\\d{1,2})[/\\-.](\\d{1,2})$").find(trimmed)
+        if (isoMatch != null) {
+            val year = isoMatch.groupValues[1]
+            val mm = isoMatch.groupValues[2].toIntOrNull()
+            val dd = isoMatch.groupValues[3].padStart(2, '0')
+            if (mm != null && mm in 1..12) {
+                return "$dd ${monthNamesShort[mm - 1]} $year"
+            }
+        }
+
+        return fixOcrDigitsInNumericToken(trimmed).trim()
     }
 
     private fun parseBengaliDate(text: String): String? {
@@ -270,13 +414,13 @@ object BangladeshNidParser {
 
     private fun extractBloodGroup(normalizedText: String): String {
         val labeled = Regex(
-            "(?:Blood\\s*Group|রক্তের\\s*গ্রুপ)\\s*[:\\-]?\\s*(AB|A|B|O|0|8)\\s*([+-]|pos|neg|ve\\+|ve-|\\+ve|-ve)?",
+            "(?:Blood\\s*Group|রক্তের\\s*গ্রুপ)\\s*[:\\-]?\\s*\\(?\\s*(AB|A|B|O|0|8|Q)\\s*([+-]|†|pos|neg|ve\\+|ve-|\\+ve|-ve)?\\s*\\)?",
             RegexOption.IGNORE_CASE
         ).find(normalizedText)
         if (labeled != null) {
             val rawGroup = labeled.groupValues[1].uppercase()
             val group = when (rawGroup) {
-                "0" -> "O"
+                "0", "Q" -> "O"
                 "8" -> "B"
                 else -> rawGroup
             }
@@ -285,7 +429,9 @@ object BangladeshNidParser {
             return "$group$sign"
         }
 
-        val standalone = Regex("\\b(AB|A|B|O)\\s*([+-])(?:ve)?\\b").find(normalizedText)
+        // Fixed regex: do NOT use \b after '+' or '-' because they are non-word chars!
+        val standalone = Regex("(?<![A-Za-z0-9])(AB|A|B|O)\\s*([+-])(?:ve)?(?![A-Za-z0-9])")
+            .find(normalizedText)
         if (standalone != null) {
             return "${standalone.groupValues[1].uppercase()}${standalone.groupValues[2]}"
         }
@@ -296,12 +442,12 @@ object BangladeshNidParser {
         val ignoredHeaders = listOf(
             "GOVERNMENT", "PEOPLE", "REPUBLIC", "BANGLADESH", "NATIONAL",
             "IDENTITY", "ID CARD", "NID", "BIRTH", "BLOOD", "ISSUE", "ADDRESS",
-            "FATHER", "MOTHER", "SIGNATURE", "PLACE"
+            "FATHER", "MOTHER", "SIGNATURE", "PLACE", "BGD"
         )
 
         for (i in lines.indices) {
             val line = lines[i]
-            val match = Regex("^Name\\s*[:\\-]?\\s*(.*)$", RegexOption.IGNORE_CASE).find(line)
+            val match = Regex("^(?:Name|Narne|Nane)\\s*[:\\-|]?\\s*(.*)$", RegexOption.IGNORE_CASE).find(line)
             if (match != null) {
                 val inline = match.groupValues[1].trim()
                 if (inline.isNotBlank() && isValidEnglishPersonName(inline, ignoredHeaders)) {
@@ -319,6 +465,7 @@ object BangladeshNidParser {
             letters >= 5 &&
                 candidate.contains(" ") &&
                 candidate == candidate.uppercase() &&
+                !candidate.contains("<") &&
                 isValidEnglishPersonName(candidate, ignoredHeaders)
         }.orEmpty()
     }
@@ -327,6 +474,7 @@ object BangladeshNidParser {
         val upper = value.uppercase()
         if (ignoredHeaders.any { it in upper }) return false
         if (value.any { it.isDigit() }) return false
+        if (value.contains("<") || value.contains(">")) return false
         val latinCount = value.count { it in 'A'..'Z' || it in 'a'..'z' }
         return latinCount >= 3
     }
@@ -338,7 +486,7 @@ object BangladeshNidParser {
         )
         for (i in lines.indices) {
             val line = lines[i]
-            val match = Regex("^নাম\\s*[:\\-|।]?\\s*(.*)$").find(line)
+            val match = Regex("^.*?নাম\\s*[:\\-|।]?\\s*(.*)$").find(line)
             if (match != null) {
                 val inline = match.groupValues[1].trim()
                 if (containsBengali(inline) && ignoredBn.none { inline.contains(it) }) {
@@ -390,11 +538,11 @@ object BangladeshNidParser {
     private fun extractAddress(lines: List<String>): String {
         val stopMarkers = listOf(
             "blood", "রক্তের", "প্রদানের", "প্রদানকারী", "issue",
-            "nid no", "place of birth", "জন্মস্থান", "স্বাক্ষর", "signature"
+            "nid no", "place of birth", "জন্মস্থান", "স্বাক্ষর", "signature", "i<bgd"
         )
         for (i in lines.indices) {
             val line = lines[i]
-            val match = Regex("^(?:ঠিকানা|Address)\\s*[:\\-|।]?\\s*(.*)$", RegexOption.IGNORE_CASE).find(line)
+            val match = Regex("^.*?(?:ঠিকানা|Address)\\s*[:\\-|।]?\\s*(.*)$", RegexOption.IGNORE_CASE).find(line)
             if (match != null) {
                 val collected = mutableListOf<String>()
                 val firstPart = match.groupValues[1].trim()
@@ -410,7 +558,14 @@ object BangladeshNidParser {
                 return collected.joinToString(", ").trimEnd(',', ' ', '।')
             }
         }
-        return ""
+
+        // Fallback for back-side cards where OCR missed the "ঠিকানা:" prefix line
+        val addrParts = lines.filter { line ->
+            line.contains("বাসা") || line.contains("হোল্ডিং") || line.contains("গ্রাম") ||
+                line.contains("ডাকঘর") || line.contains("উপজেলা") || line.contains("Holding") ||
+                line.contains("Post Office")
+        }
+        return addrParts.take(3).joinToString(", ").trimEnd(',', ' ', '।')
     }
 
     private fun containsBengali(text: String): Boolean =

@@ -164,4 +164,46 @@ class SmartScanUnitTests {
         assertFalse(dedup.shouldEmit("QR_CODE:hello", now = 2500L))
         assertTrue(dedup.shouldEmit("QR_CODE:hello", now = 3500L))
     }
+
+    @Test
+    fun `parse smart nid back side td1 mrz and address`() {
+        val backOcr = """
+            ঠিকানা: বাসা/হোল্ডিং: ১৪, গ্রাম/রাস্তা: মিরপুর ১০, ডাকঘর: মিরপুর-১২১৬, ঢাকা
+            Blood Group: B+ Place of Birth: DHAKA
+            Issue Date: 12 Jan 2020
+            I<BGD568123490<1<<<<<<<<<<<<<<
+            9408145M3001012BGD<<<<<<<<<<<8
+            RAHMAN<<TARIQUR<<<<<<<<<<<<<<<
+        """.trimIndent()
+
+        assertTrue(BangladeshNidParser.looksLikeBangladeshNid(backOcr))
+        val parsed = BangladeshNidParser.parse(backOcr)
+        assertEquals("568 123 4901", parsed.nidNumber)
+        assertEquals("14 Aug 1994", parsed.dateOfBirth)
+        assertEquals("TARIQUR RAHMAN", parsed.nameEnglish)
+        assertEquals("B+", parsed.bloodGroup)
+        assertTrue(parsed.address.contains("মিরপুর"))
+        assertEquals("Smart NID Card (Back)", parsed.cardTypeHint)
+    }
+
+    @Test
+    fun `parse legacy pdf417 xml payload stripping binary fp and ds tags`() {
+        val xmlPayload = "<pin>19902692512000123</pin><name>MD KAMRUL HASAN</name><DOB>1990-05-12</DOB><FP>RAWBINARYGARBAGE123</FP><ds>SIGNBYTES</ds>"
+        assertTrue(BangladeshNidParser.looksLikeBangladeshNid("", xmlPayload))
+
+        val classified = SmartContentClassifier.classify(xmlPayload, BarcodeFormatType.PDF417)
+        assertEquals(SmartContentType.NID_SMART_CARD, classified.contentType)
+        assertEquals("19902692512000123", classified.nidData?.nidNumber)
+        assertEquals("MD KAMRUL HASAN", classified.nidData?.nameEnglish)
+        assertEquals("12 May 1990", classified.nidData?.dateOfBirth)
+    }
+
+    @Test
+    fun `parse standalone blood group followed by space or newline`() {
+        val text = "Name: ARIF HOSSAIN\nB+ \nDate of Birth: 03Mar1996\nNID No. 123 456 7890"
+        val parsed = BangladeshNidParser.parse(text)
+        assertEquals("B+", parsed.bloodGroup)
+        assertEquals("03 Mar 1996", parsed.dateOfBirth)
+        assertEquals("123 456 7890", parsed.nidNumber)
+    }
 }
