@@ -59,25 +59,25 @@ jobs:
 
       - name: Prepare Release APK filenames
         run: |
-          cp app/build/outputs/apk/debug/app-debug.apk SmartScan-v1.0-debug.apk
+          cp app/build/outputs/apk/debug/app-debug.apk SmartScan-v1.1-debug.apk
           cp app/build/outputs/apk/debug/app-debug.apk SmartScan-debug.apk
 
       - name: Upload Debug APK Artifact
         uses: actions/upload-artifact@v6
         with:
           name: SmartScan-debug-apk
-          path: SmartScan-v1.0-debug.apk
+          path: SmartScan-v1.1-debug.apk
 
       - name: Publish GitHub Release with APK
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          if gh release view v1.0 >/dev/null 2>&1; then
-            gh release upload v1.0 SmartScan-v1.0-debug.apk SmartScan-debug.apk --clobber
+          if gh release view v1.1 >/dev/null 2>&1; then
+            gh release upload v1.1 SmartScan-v1.1-debug.apk SmartScan-debug.apk --clobber
           else
-            gh release create v1.0 SmartScan-v1.0-debug.apk SmartScan-debug.apk \
-              --title "Smart Scan v1.0" \
-              --notes "Smart Scan Android Debug APK" \
+            gh release create v1.1 SmartScan-v1.1-debug.apk SmartScan-debug.apk \
+              --title "Smart Scan v1.1" \
+              --notes "Smart Scan v1.1: Fixed Camera2 continuous autofocus, 3-tier camera fallback for all phones, tap-to-focus lock ring & zoom presets (1x/1.5x/2x/3x), universal QR/barcode/PDF417 multi-pass & inverted decoding, Smart NID back-side TD1 MRZ, legacy PDF417 XML stripping, and NID OCR accuracy fixes." \
               --latest
           fi
 

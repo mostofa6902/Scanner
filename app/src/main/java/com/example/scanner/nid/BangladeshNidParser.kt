@@ -60,8 +60,9 @@ object BangladeshNidParser {
 
     private fun normalizeLabelLine(line: String): String {
         return line.trim()
-            .replace('\u0983', ':') // Bengali visarga ঃ often used as colon
             .replace('：', ':')
+            // Convert Bengali visarga (ঃ) used as a colon separator while preserving honorifics like মোঃ and ডঃ
+            .replace(Regex("(?<!মো)(?<!ড)\u0983"), ":")
             .replace(Regex("\\s+"), " ")
     }
 
@@ -143,14 +144,13 @@ object BangladeshNidParser {
 
         for (i in compactLines.indices) {
             val line = compactLines[i]
-            if (line.startsWith("I<BGD") || line.startsWith("1<BGD") || line.startsWith("I<8GD")) {
-                // Line 1: I<BGD + 9 digits + '<' or digit + check digit
-                val afterCountry = line.substring(5)
-                val rawDoc = afterCountry.takeWhile { it != '<' || nid.length < 10 }
+            val mrzHeader = Regex("(?:I|1|\\|)<(?:B|8)(?:G|6)D").find(line)
+            if (mrzHeader != null) {
+                val afterCountry = line.substring(mrzHeader.range.last + 1)
                 val digits = fixOcrDigitsInNumericToken(afterCountry.replace("<", "")).filter { it.isDigit() }
                 if (digits.length >= 10) {
                     nid = formatNidDigits(digits.take(10))
-                } else if (rawDoc.filter { it.isDigit() }.length >= 9) {
+                } else if (digits.length >= 9) {
                     nid = digits
                 }
 
@@ -447,6 +447,10 @@ object BangladeshNidParser {
 
         for (i in lines.indices) {
             val line = lines[i]
+            // Avoid matching "Father's Name", "Mother's Name", or "Husband's Name"
+            if (line.contains("father", true) || line.contains("mother", true) || line.contains("husband", true)) {
+                continue
+            }
             val match = Regex("^(?:Name|Narne|Nane)\\s*[:\\-|]?\\s*(.*)$", RegexOption.IGNORE_CASE).find(line)
             if (match != null) {
                 val inline = match.groupValues[1].trim()
@@ -486,6 +490,10 @@ object BangladeshNidParser {
         )
         for (i in lines.indices) {
             val line = lines[i]
+            // Explicitly skip "পিতার নাম:", "মাতার নাম:", "স্বামীর নাম:" so parent names never overwrite cardholder name
+            if (line.contains("পিতা") || line.contains("মাতা") || line.contains("স্বামী")) {
+                continue
+            }
             val match = Regex("^.*?নাম\\s*[:\\-|।]?\\s*(.*)$").find(line)
             if (match != null) {
                 val inline = match.groupValues[1].trim()
@@ -509,10 +517,18 @@ object BangladeshNidParser {
 
     private fun extractParentName(lines: List<String>, isFather: Boolean): String {
         val keywords = if (isFather) {
-            listOf("পিতা", "স্বামী", "Father's Name", "Father Name", "Father")
+            listOf(
+                "পিতার নাম", "স্বামীর নাম", "পিতা", "স্বামী",
+                "Father's Name", "Father’s Name", "Fathers Name", "Father Name", "Father's", "Father’s", "Father"
+            )
         } else {
-            listOf("মাতা", "Mother's Name", "Mother Name", "Mother")
+            listOf(
+                "মাতার নাম", "মাতা",
+                "Mother's Name", "Mother’s Name", "Mothers Name", "Mother Name", "Mother's", "Mother’s", "Mother"
+            )
         }
+
+        val leftoverPrefixRegex = Regex("^(?:র\\s*নাম|নাম|['’]?s\\s*name|name|['’]s)\\s*[:\\-|।]?\\s*", RegexOption.IGNORE_CASE)
 
         for (i in lines.indices) {
             val line = lines[i]
@@ -520,7 +536,8 @@ object BangladeshNidParser {
                 val regex = Regex("^.*?${Regex.escape(kw)}\\s*[:\\-|।]?\\s*(.*)$", RegexOption.IGNORE_CASE)
                 val match = regex.find(line)
                 if (match != null) {
-                    val value = match.groupValues[1].trim()
+                    val rawValue = match.groupValues[1].trim()
+                    val value = rawValue.replace(leftoverPrefixRegex, "").trim()
                     if (value.length >= 2 && !isLabelOnlyLine(value)) return value
                     val next = lines.getOrNull(i + 1)?.trim().orEmpty()
                     if (next.length >= 2 && !next.contains(":") && !isLabelOnlyLine(next)) return next

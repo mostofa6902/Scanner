@@ -594,6 +594,22 @@ fun NidScannerScreen(
                         Spacer(Modifier.width(6.dp))
                         Text(strings.resetCrop)
                     }
+
+                    OutlinedButton(
+                        onClick = {
+                            onUpdateCropQuad(
+                                ImagePerspectiveProcessor.CropQuad(
+                                    topLeft = PointF(0f, 0f),
+                                    topRight = PointF(1f, 0f),
+                                    bottomRight = PointF(1f, 1f),
+                                    bottomLeft = PointF(0f, 1f)
+                                )
+                            )
+                        },
+                        modifier = Modifier.testTag("nid_full_crop_button")
+                    ) {
+                        Text("Full Card")
+                    }
                 }
 
                 Button(

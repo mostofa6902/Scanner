@@ -10,6 +10,8 @@ import android.os.VibratorManager
 
 class FeedbackManager(private val context: Context) {
 
+    private var lastBeepMs: Long = 0L
+
     fun triggerScanFeedback(vibrate: Boolean, beep: Boolean) {
         if (vibrate) vibrateSuccess()
         if (beep) playBeep()
@@ -33,13 +35,17 @@ class FeedbackManager(private val context: Context) {
         }
     }
 
+    @Synchronized
     private fun playBeep() {
+        val now = System.currentTimeMillis()
+        if (now - lastBeepMs < 350L) return
+        lastBeepMs = now
         runCatching {
             val toneGen = ToneGenerator(AudioManager.STREAM_MUSIC, 65)
             toneGen.startTone(ToneGenerator.TONE_PROP_ACK, 110)
             android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
                 runCatching { toneGen.release() }
-            }, 250L)
+            }, 260L)
         }
     }
 }

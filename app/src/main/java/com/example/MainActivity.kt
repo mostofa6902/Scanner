@@ -277,7 +277,8 @@ fun SmartScanRootApp(viewModel: SmartScanViewModel) {
                                 isScreenActive = isScannerActive,
                                 onModeChange = viewModel::setScanMode,
                                 onBarcodeDetected = viewModel::onLiveBarcodeDetected,
-                                onGalleryImagePicked = { uri -> viewModel.scanGalleryImage(uri) }
+                                onGalleryImagePicked = { uri -> viewModel.scanGalleryImage(uri) },
+                                onShowMessage = showMessage
                             )
                         }
 

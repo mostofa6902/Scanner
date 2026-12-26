@@ -41,6 +41,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.example.domain.classifier.SmartContentClassifier
 import com.example.domain.model.ScannedCodeResult
@@ -54,12 +55,14 @@ import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
 import java.util.UUID
+import java.util.concurrent.Executor
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
+import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.roundToInt
 
@@ -127,7 +130,8 @@ private object CameraSessionCoordinator {
 }
 
 @androidx.annotation.OptIn(ExperimentalCamera2Interop::class)
-private fun applyContinuousAutoFocus(extender: Camera2Interop.Extender<*>) {
+private fun applyRearContinuousAutoFocus(extender: Camera2Interop.Extender<*>, isRearCamera: Boolean) {
+    if (!isRearCamera) return
     extender.setCaptureRequestOption(
         CaptureRequest.CONTROL_AF_MODE,
         CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE
@@ -138,12 +142,56 @@ private fun applyContinuousAutoFocus(extender: Camera2Interop.Extender<*>) {
     )
 }
 
+private fun resolutionSelectorFor(size: Size): ResolutionSelector =
+    ResolutionSelector.Builder()
+        .setResolutionStrategy(
+            ResolutionStrategy(size, ResolutionStrategy.FALLBACK_RULE_CLOSEST_LOWER_THEN_HIGHER)
+        )
+        .build()
+
+/**
+ * Binds CameraX use cases with a 3-tier resolution fallback (1080p -> 720p -> default)
+ * so budget/LEGACY Camera2 devices never fail silently with a black screen.
+ */
+private fun bindWithFallback(
+    cameraProvider: ProcessCameraProvider,
+    lifecycleOwner: LifecycleOwner,
+    selector: CameraSelector,
+    ownerId: String,
+    buildUseCases: (ResolutionSelector?) -> List<UseCase>
+): Pair<Camera, List<UseCase>> {
+    val tiers = listOf<ResolutionSelector?>(
+        resolutionSelectorFor(Size(1920, 1080)),
+        resolutionSelectorFor(Size(1280, 720)),
+        null
+    )
+    var lastError: Throwable? = null
+    for (tier in tiers) {
+        val useCases = buildUseCases(tier)
+        try {
+            CameraSessionCoordinator.claimAndUnbindPrevious(cameraProvider, ownerId)
+            val bound = cameraProvider.bindToLifecycle(
+                lifecycleOwner,
+                selector,
+                *useCases.toTypedArray()
+            )
+            CameraSessionCoordinator.registerBoundUseCases(ownerId, useCases)
+            return bound to useCases
+        } catch (t: Throwable) {
+            lastError = t
+            Log.w(TAG, "bindToLifecycle failed for tier=${tier != null}, retrying fallback", t)
+            runCatching { cameraProvider.unbind(*useCases.toTypedArray()) }
+        }
+    }
+    throw lastError ?: IllegalStateException("Camera bind failed on all resolution tiers")
+}
+
 private fun triggerFocusAtPoint(
     camera: Camera,
     previewView: PreviewView,
     x: Float,
     y: Float,
-    mainExecutor: java.util.concurrent.Executor,
+    mainExecutor: Executor,
     onStateChanged: (FocusVisualState) -> Unit,
     onCompleted: ((Boolean) -> Unit)? = null
 ) {
@@ -153,7 +201,6 @@ private fun triggerFocusAtPoint(
         point,
         FocusMeteringAction.FLAG_AF or FocusMeteringAction.FLAG_AE or FocusMeteringAction.FLAG_AWB
     )
-        // Hold locked focus for 5 seconds before smoothly returning to continuous AF
         .setAutoCancelDuration(5, TimeUnit.SECONDS)
         .build()
 
@@ -200,7 +247,8 @@ fun CameraBarcodeScannerView(
     onResultDetected: (ScannedCodeResult) -> Unit,
     onZoomRatioChanged: (Float) -> Unit = {},
     onFocusStateChanged: (FocusVisualState) -> Unit = {},
-    onControlReady: (CameraControlHandle) -> Unit = {}
+    onControlReady: (CameraControlHandle) -> Unit = {},
+    onCameraError: (String) -> Unit = {}
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -223,6 +271,7 @@ fun CameraBarcodeScannerView(
     val deduplicator = remember { ScanDeduplicator() }
     val analyzerExecutor = remember { Executors.newSingleThreadExecutor() }
     val barcodeScannerHelper = remember { UniversalBarcodeScanner() }
+    val activeAnalysisRef = remember { AtomicReference<ImageAnalysis?>(null) }
 
     val latestPaused by rememberUpdatedState(isAnalysisPaused)
     val latestAutoZoom by rememberUpdatedState(autoZoomEnabled)
@@ -231,9 +280,8 @@ fun CameraBarcodeScannerView(
     val latestOnZoom by rememberUpdatedState(onZoomRatioChanged)
     val latestOnFocusState by rememberUpdatedState(onFocusStateChanged)
     val latestOnControlReady by rememberUpdatedState(onControlReady)
+    val latestOnError by rememberUpdatedState(onCameraError)
 
-    // Keep one reusable BarcodeScanner per mode and close only when the view is permanently disposed.
-    // This eliminates "BarcodeScanner is closed" race conditions while switching modes.
     val scannerCache = remember { mutableMapOf<ScanMode, BarcodeScanner>() }
     val activeScannerRef = remember { AtomicReference<BarcodeScanner?>(null) }
     val lastUserInteractionMs = remember { AtomicLong(0L) }
@@ -244,23 +292,29 @@ fun CameraBarcodeScannerView(
                 scannerCache.getOrPut(mode) {
                     barcodeScannerHelper.createClient(
                         mode = mode,
-                        maxZoomRatio = 2.8f,
+                        maxZoomRatio = 2.2f,
                         onZoomSuggested = { suggestedRatio ->
                             val cam = cameraRef.get()
-                            val recentlyInteracted = SystemClock.elapsedRealtime() - lastUserInteractionMs.get() < 4000L
+                            val recentlyInteracted = SystemClock.elapsedRealtime() - lastUserInteractionMs.get() < 4500L
                             if (cam != null && latestAutoZoom && !latestPaused && !recentlyInteracted) {
                                 val zoomState = cam.cameraInfo.zoomState.value
+                                val currentZoom = zoomState?.zoomRatio ?: 1f
                                 val clamped = suggestedRatio.coerceIn(
                                     zoomState?.minZoomRatio ?: 1f,
-                                    minOf(zoomState?.maxZoomRatio ?: 2.8f, 2.8f)
+                                    minOf(zoomState?.maxZoomRatio ?: 2.2f, 2.2f)
                                 )
-                                mainExecutor.execute {
-                                    runCatching {
-                                        cam.cameraControl.setZoomRatio(clamped)
-                                        latestOnZoom(clamped)
+                                // Ignore tiny jitter so camera focus stays steady
+                                if (abs(clamped - currentZoom) >= 0.15f) {
+                                    mainExecutor.execute {
+                                        runCatching {
+                                            cam.cameraControl.setZoomRatio(clamped)
+                                            latestOnZoom(clamped)
+                                        }
                                     }
+                                    true
+                                } else {
+                                    false
                                 }
-                                true
                             } else {
                                 false
                             }
@@ -293,17 +347,19 @@ fun CameraBarcodeScannerView(
 
     DisposableEffect(Unit) {
         onDispose {
+            runCatching { activeAnalysisRef.getAndSet(null)?.clearAnalyzer() }
             activeScannerRef.set(null)
+            analyzerExecutor.shutdown()
             synchronized(scannerCache) {
                 scannerCache.values.forEach { client -> runCatching { client.close() } }
                 scannerCache.clear()
             }
-            analyzerExecutor.shutdown()
         }
     }
 
     DisposableEffect(lifecycleOwner, useFrontCamera, isScreenActive) {
         if (!isScreenActive) {
+            runCatching { activeAnalysisRef.getAndSet(null)?.clearAnalyzer() }
             cameraRef.set(null)
             camera = null
             latestOnControlReady(CameraControlHandle(isReady = false))
@@ -319,59 +375,35 @@ fun CameraBarcodeScannerView(
                 val cameraProvider = runCatching { cameraProviderFuture.get() }.getOrNull() ?: return@Runnable
                 if (isDisposed.get() || !latestScreenActive) return@Runnable
 
-                val selector = when {
-                    useFrontCamera && runCatching { cameraProvider.hasCamera(CameraSelector.DEFAULT_FRONT_CAMERA) }.getOrDefault(false) ->
-                        CameraSelector.DEFAULT_FRONT_CAMERA
-                    runCatching { cameraProvider.hasCamera(CameraSelector.DEFAULT_BACK_CAMERA) }.getOrDefault(false) ->
-                        CameraSelector.DEFAULT_BACK_CAMERA
-                    else -> CameraSelector.DEFAULT_BACK_CAMERA
+                val hasFront = runCatching { cameraProvider.hasCamera(CameraSelector.DEFAULT_FRONT_CAMERA) }.getOrDefault(false)
+                val usingFront = useFrontCamera && hasFront
+                val selector = if (usingFront) {
+                    CameraSelector.DEFAULT_FRONT_CAMERA
+                } else {
+                    CameraSelector.DEFAULT_BACK_CAMERA
                 }
 
-                // Prefer crisp 1080p for dense 1D/PDF417 barcodes, gracefully falling back to 720p on low-end hardware
-                val analysisResolutionSelector = ResolutionSelector.Builder()
-                    .setResolutionStrategy(
-                        ResolutionStrategy(
-                            Size(1920, 1080),
-                            ResolutionStrategy.FALLBACK_RULE_CLOSEST_LOWER_THEN_HIGHER
-                        )
-                    )
-                    .build()
-
-                val previewBuilder = Preview.Builder()
-                    .setResolutionSelector(analysisResolutionSelector)
-                applyContinuousAutoFocus(Camera2Interop.Extender(previewBuilder))
-                val preview = previewBuilder.build().also {
-                    it.surfaceProvider = previewView.surfaceProvider
-                }
-
-                val imageAnalysisBuilder = ImageAnalysis.Builder()
-                    .setResolutionSelector(analysisResolutionSelector)
-                    .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
-                applyContinuousAutoFocus(Camera2Interop.Extender(imageAnalysisBuilder))
-                val imageAnalysis = imageAnalysisBuilder.build()
-
-                // Ensure active scanner is ready right away before first frame arrives
                 if (activeScannerRef.get() == null) {
                     activeScannerRef.set(getOrCreateScanner(scanMode))
                 }
 
-                imageAnalysis.setAnalyzer(analyzerExecutor) { imageProxy ->
+                val analyzer = ImageAnalysis.Analyzer { imageProxy ->
                     val client = activeScannerRef.get()
                     if (isDisposed.get() || latestPaused || client == null) {
                         imageProxy.close()
-                        return@setAnalyzer
+                        return@Analyzer
                     }
                     val mediaImage = imageProxy.image
                     if (mediaImage == null) {
                         imageProxy.close()
-                        return@setAnalyzer
+                        return@Analyzer
                     }
                     val inputImage = try {
                         InputImage.fromMediaImage(mediaImage, imageProxy.imageInfo.rotationDegrees)
                     } catch (e: Exception) {
                         Log.w(TAG, "Failed to build InputImage", e)
                         imageProxy.close()
-                        return@setAnalyzer
+                        return@Analyzer
                     }
                     client.process(inputImage)
                         .addOnSuccessListener { barcodes ->
@@ -399,22 +431,38 @@ fun CameraBarcodeScannerView(
                         }
                 }
 
-                val useCases = listOf<UseCase>(preview, imageAnalysis)
                 runCatching {
-                    CameraSessionCoordinator.claimAndUnbindPrevious(cameraProvider, ownerId)
-                    val bound = cameraProvider.bindToLifecycle(
-                        lifecycleOwner,
-                        selector,
-                        preview,
-                        imageAnalysis
-                    )
+                    val (bound, useCases) = bindWithFallback(
+                        cameraProvider = cameraProvider,
+                        lifecycleOwner = lifecycleOwner,
+                        selector = selector,
+                        ownerId = ownerId
+                    ) { tierSelector ->
+                        val previewBuilder = Preview.Builder()
+                        if (tierSelector != null) previewBuilder.setResolutionSelector(tierSelector)
+                        applyRearContinuousAutoFocus(Camera2Interop.Extender(previewBuilder), isRearCamera = !usingFront)
+                        val preview = previewBuilder.build().also {
+                            it.surfaceProvider = previewView.surfaceProvider
+                        }
+
+                        val analysisBuilder = ImageAnalysis.Builder()
+                            .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                        if (tierSelector != null) analysisBuilder.setResolutionSelector(tierSelector)
+                        applyRearContinuousAutoFocus(Camera2Interop.Extender(analysisBuilder), isRearCamera = !usingFront)
+                        val analysis = analysisBuilder.build()
+                        if (!analyzerExecutor.isShutdown) {
+                            analysis.setAnalyzer(analyzerExecutor, analyzer)
+                        }
+                        activeAnalysisRef.set(analysis)
+                        listOf(preview, analysis)
+                    }
+
                     boundUseCasesRef.set(useCases)
-                    CameraSessionCoordinator.registerBoundUseCases(ownerId, useCases)
                     cameraRef.set(bound)
                     camera = bound
 
-                    if (bound.cameraInfo.hasFlashUnit() && !useFrontCamera) {
-                        bound.cameraControl.enableTorch(torchEnabled)
+                    if (bound.cameraInfo.hasFlashUnit() && !usingFront) {
+                        runCatching { bound.cameraControl.enableTorch(torchEnabled) }
                     }
 
                     latestOnControlReady(
@@ -496,7 +544,8 @@ fun CameraBarcodeScannerView(
                         true
                     }
                 }.onFailure { e ->
-                    Log.e(TAG, "Failed to bind barcode camera", e)
+                    Log.e(TAG, "Failed to bind barcode camera on all tiers", e)
+                    latestOnError(e.localizedMessage ?: "Camera unavailable on this device")
                 }
             }
 
@@ -504,6 +553,7 @@ fun CameraBarcodeScannerView(
 
             onDispose {
                 isDisposed.set(true)
+                runCatching { activeAnalysisRef.getAndSet(null)?.clearAnalyzer() }
                 cameraRef.set(null)
                 camera = null
                 latestOnControlReady(CameraControlHandle(isReady = false))
@@ -561,6 +611,7 @@ fun NidCameraCaptureView(
     val cameraRef = remember { AtomicReference<Camera?>(null) }
     val captureExecutor = remember { Executors.newSingleThreadExecutor() }
     val analysisExecutor = remember { Executors.newSingleThreadExecutor() }
+    val activeAnalysisRef = remember { AtomicReference<ImageAnalysis?>(null) }
 
     val latestAutoScan by rememberUpdatedState(autoScanEnabled)
     val latestScreenActive by rememberUpdatedState(isScreenActive)
@@ -590,15 +641,17 @@ fun NidCameraCaptureView(
 
     DisposableEffect(Unit) {
         onDispose {
-            runCatching { latinDetector.close() }
-            runCatching { barcodeDetector.close() }
+            runCatching { activeAnalysisRef.getAndSet(null)?.clearAnalyzer() }
             captureExecutor.shutdown()
             analysisExecutor.shutdown()
+            runCatching { latinDetector.close() }
+            runCatching { barcodeDetector.close() }
         }
     }
 
     DisposableEffect(lifecycleOwner, isScreenActive) {
         if (!isScreenActive) {
+            runCatching { activeAnalysisRef.getAndSet(null)?.clearAnalyzer() }
             cameraRef.set(null)
             camera = null
             latestOnControlReady(CameraControlHandle(isReady = false))
@@ -619,79 +672,61 @@ fun NidCameraCaptureView(
                 val cameraProvider = runCatching { cameraProviderFuture.get() }.getOrNull() ?: return@Runnable
                 if (isDisposed.get() || !latestScreenActive) return@Runnable
 
-                val resolutionSelector = ResolutionSelector.Builder()
-                    .setResolutionStrategy(
-                        ResolutionStrategy(
-                            Size(1920, 1080),
-                            ResolutionStrategy.FALLBACK_RULE_CLOSEST_LOWER_THEN_HIGHER
-                        )
-                    )
-                    .build()
-
-                val previewBuilder = Preview.Builder()
-                    .setResolutionSelector(resolutionSelector)
-                applyContinuousAutoFocus(Camera2Interop.Extender(previewBuilder))
-                val preview = previewBuilder.build().also {
-                    it.surfaceProvider = previewView.surfaceProvider
-                }
-
-                val captureBuilder = ImageCapture.Builder()
-                    .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
-                    .setResolutionSelector(resolutionSelector)
-                applyContinuousAutoFocus(Camera2Interop.Extender(captureBuilder))
-                val imageCapture = captureBuilder.build()
+                val captureHolder = AtomicReference<ImageCapture?>(null)
 
                 val executeTakePicture: (Boolean, String, String) -> Unit = { isAuto, liveCode, liveFormat ->
-                    imageCapture.takePicture(
-                        captureExecutor,
-                        object : ImageCapture.OnImageCapturedCallback() {
-                            override fun onCaptureSuccess(image: ImageProxy) {
-                                try {
-                                    val fullBitmap = imageProxyToRotatedBitmap(image)
-                                    val finalBitmap = if (fullBitmap != null && isAuto) {
-                                        // Use generous safe framing so back-side PDF417 barcodes & MRZ lines are never clipped
-                                        cropGenerousCardRegion(fullBitmap).also { cropped ->
-                                            if (cropped !== fullBitmap && !fullBitmap.isRecycled) {
-                                                fullBitmap.recycle()
+                    val imgCap = captureHolder.get()
+                    if (imgCap != null && !captureExecutor.isShutdown) {
+                        imgCap.takePicture(
+                            captureExecutor,
+                            object : ImageCapture.OnImageCapturedCallback() {
+                                override fun onCaptureSuccess(image: ImageProxy) {
+                                    try {
+                                        val fullBitmap = imageProxyToRotatedBitmap(image)
+                                        val finalBitmap = if (fullBitmap != null && isAuto) {
+                                            cropGenerousCardRegion(fullBitmap).also { cropped ->
+                                                if (cropped !== fullBitmap && !fullBitmap.isRecycled) {
+                                                    fullBitmap.recycle()
+                                                }
+                                            }
+                                        } else {
+                                            fullBitmap
+                                        }
+                                        mainExecutor.execute {
+                                            if (finalBitmap != null && !isDisposed.get()) {
+                                                latestOnCaptured(
+                                                    NidCaptureResult(
+                                                        bitmap = finalBitmap,
+                                                        isAutoCapture = isAuto,
+                                                        preDecodedBarcodeText = liveCode,
+                                                        preDecodedBarcodeFormat = liveFormat
+                                                    )
+                                                )
+                                            } else if (!isDisposed.get()) {
+                                                autoTriggered.set(false)
+                                                consecutiveNidHits.set(0)
+                                                latestOnHighlight(false)
+                                                latestOnError("Failed to decode captured card frame.")
                                             }
                                         }
-                                    } else {
-                                        fullBitmap
+                                    } finally {
+                                        image.close()
                                     }
+                                }
+
+                                override fun onError(exception: ImageCaptureException) {
+                                    autoTriggered.set(false)
+                                    consecutiveNidHits.set(0)
                                     mainExecutor.execute {
-                                        if (finalBitmap != null && !isDisposed.get()) {
-                                            latestOnCaptured(
-                                                NidCaptureResult(
-                                                    bitmap = finalBitmap,
-                                                    isAutoCapture = isAuto,
-                                                    preDecodedBarcodeText = liveCode,
-                                                    preDecodedBarcodeFormat = liveFormat
-                                                )
-                                            )
-                                        } else if (!isDisposed.get()) {
-                                            autoTriggered.set(false)
-                                            consecutiveNidHits.set(0)
+                                        if (!isDisposed.get()) {
                                             latestOnHighlight(false)
-                                            latestOnError("Failed to decode captured card frame.")
+                                            latestOnError(exception.localizedMessage ?: "Camera capture failed")
                                         }
                                     }
-                                } finally {
-                                    image.close()
                                 }
                             }
-
-                            override fun onError(exception: ImageCaptureException) {
-                                autoTriggered.set(false)
-                                consecutiveNidHits.set(0)
-                                mainExecutor.execute {
-                                    if (!isDisposed.get()) {
-                                        latestOnHighlight(false)
-                                        latestOnError(exception.localizedMessage ?: "Camera capture failed")
-                                    }
-                                }
-                            }
-                        }
-                    )
+                        )
+                    }
                 }
 
                 val capturePhotoWithFocus: (Boolean, String, String) -> Unit = { isAuto, liveCode, liveFormat ->
@@ -712,36 +747,29 @@ fun NidCameraCaptureView(
                             onStateChanged = { latestOnFocusState(it) },
                             onCompleted = { fireOnce() }
                         )
-                        // Safety fallback so capture never hangs if AF takes too long on low-end lenses
                         previewView.postDelayed({ fireOnce() }, 550L)
                     } else {
                         executeTakePicture(isAuto, liveCode, liveFormat)
                     }
                 }
 
-                val imageAnalysisBuilder = ImageAnalysis.Builder()
-                    .setResolutionSelector(resolutionSelector)
-                    .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
-                applyContinuousAutoFocus(Camera2Interop.Extender(imageAnalysisBuilder))
-                val imageAnalysis = imageAnalysisBuilder.build()
-
-                imageAnalysis.setAnalyzer(analysisExecutor) { imageProxy ->
+                val analyzer = ImageAnalysis.Analyzer { imageProxy ->
                     val now = SystemClock.elapsedRealtime()
                     if (isDisposed.get() || !latestAutoScan || autoTriggered.get() || now - lastAnalysisMs.get() < 280L) {
                         imageProxy.close()
-                        return@setAnalyzer
+                        return@Analyzer
                     }
                     val mediaImage = imageProxy.image
                     if (mediaImage == null) {
                         imageProxy.close()
-                        return@setAnalyzer
+                        return@Analyzer
                     }
                     lastAnalysisMs.set(now)
                     val inputImage = try {
                         InputImage.fromMediaImage(mediaImage, imageProxy.imageInfo.rotationDegrees)
                     } catch (_: Exception) {
                         imageProxy.close()
-                        return@setAnalyzer
+                        return@Analyzer
                     }
 
                     val textTask = latinDetector.process(inputImage)
@@ -777,7 +805,6 @@ fun NidCameraCaptureView(
 
                                 if (looksLikeCard || hasStrongBarcode) {
                                     val hits = consecutiveNidHits.incrementAndGet()
-                                    // Trigger immediately on verified barcode, or after 2 steady OCR frames
                                     if (hasStrongBarcode || hits >= 2) {
                                         if (autoTriggered.compareAndSet(false, true)) {
                                             val savedCode = latestLiveBarcodeText.get()
@@ -799,22 +826,45 @@ fun NidCameraCaptureView(
                         }
                 }
 
-                val useCases = listOf<UseCase>(preview, imageCapture, imageAnalysis)
                 runCatching {
-                    CameraSessionCoordinator.claimAndUnbindPrevious(cameraProvider, ownerId)
-                    val bound = cameraProvider.bindToLifecycle(
-                        lifecycleOwner,
-                        CameraSelector.DEFAULT_BACK_CAMERA,
-                        preview,
-                        imageCapture,
-                        imageAnalysis
-                    )
+                    val (bound, useCases) = bindWithFallback(
+                        cameraProvider = cameraProvider,
+                        lifecycleOwner = lifecycleOwner,
+                        selector = CameraSelector.DEFAULT_BACK_CAMERA,
+                        ownerId = ownerId
+                    ) { tierSelector ->
+                        val previewBuilder = Preview.Builder()
+                        if (tierSelector != null) previewBuilder.setResolutionSelector(tierSelector)
+                        applyRearContinuousAutoFocus(Camera2Interop.Extender(previewBuilder), isRearCamera = true)
+                        val preview = previewBuilder.build().also {
+                            it.surfaceProvider = previewView.surfaceProvider
+                        }
+
+                        val captureBuilder = ImageCapture.Builder()
+                            .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
+                        if (tierSelector != null) captureBuilder.setResolutionSelector(tierSelector)
+                        applyRearContinuousAutoFocus(Camera2Interop.Extender(captureBuilder), isRearCamera = true)
+                        val imageCapture = captureBuilder.build()
+                        captureHolder.set(imageCapture)
+
+                        val analysisBuilder = ImageAnalysis.Builder()
+                            .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                        if (tierSelector != null) analysisBuilder.setResolutionSelector(tierSelector)
+                        applyRearContinuousAutoFocus(Camera2Interop.Extender(analysisBuilder), isRearCamera = true)
+                        val analysis = analysisBuilder.build()
+                        if (!analysisExecutor.isShutdown) {
+                            analysis.setAnalyzer(analysisExecutor, analyzer)
+                        }
+                        activeAnalysisRef.set(analysis)
+
+                        listOf(preview, imageCapture, analysis)
+                    }
+
                     boundUseCasesRef.set(useCases)
-                    CameraSessionCoordinator.registerBoundUseCases(ownerId, useCases)
                     cameraRef.set(bound)
                     camera = bound
                     if (bound.cameraInfo.hasFlashUnit()) {
-                        bound.cameraControl.enableTorch(torchEnabled)
+                        runCatching { bound.cameraControl.enableTorch(torchEnabled) }
                     }
 
                     onCaptureReady {
@@ -898,7 +948,8 @@ fun NidCameraCaptureView(
                         true
                     }
                 }.onFailure { e ->
-                    Log.e(TAG, "Failed to bind NID camera", e)
+                    Log.e(TAG, "Failed to bind NID camera on all tiers", e)
+                    latestOnError(e.localizedMessage ?: "Camera unavailable on this device")
                 }
             }
 
@@ -906,6 +957,7 @@ fun NidCameraCaptureView(
 
             onDispose {
                 isDisposed.set(true)
+                runCatching { activeAnalysisRef.getAndSet(null)?.clearAnalyzer() }
                 cameraRef.set(null)
                 camera = null
                 latestOnControlReady(CameraControlHandle(isReady = false))
@@ -929,21 +981,16 @@ fun NidCameraCaptureView(
     )
 }
 
-/**
- * Generous card crop for auto-captured frames so top/bottom PDF417 barcodes and MRZ lines are never clipped.
- */
 private fun cropGenerousCardRegion(source: Bitmap): Bitmap {
     val w = source.width
     val h = source.height
     return if (h > w) {
-        // Portrait frame: keep full width margin and generous vertical height around the centered card
         val cropW = (w * 0.96f).roundToInt().coerceIn(100, w)
         val cropH = (cropW / 1.18f).roundToInt().coerceIn(100, h)
         val left = ((w - cropW) / 2f).roundToInt().coerceIn(0, w - cropW)
         val top = ((h - cropH) / 2f).roundToInt().coerceIn(0, h - cropH)
         Bitmap.createBitmap(source, left, top, cropW, cropH)
     } else {
-        // Landscape frame: keep generous ID-1 proportion with extra margin
         val cropH = (h * 0.88f).roundToInt().coerceIn(100, h)
         val cropW = (cropH * 1.65f).roundToInt().coerceIn(100, w)
         val left = ((w - cropW) / 2f).roundToInt().coerceIn(0, w - cropW)

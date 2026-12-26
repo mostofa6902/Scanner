@@ -145,7 +145,27 @@ class UniversalBarcodeScanner {
                 if (!crisp.isRecycled) crisp.recycle()
             }
 
-            // Pass 6: Rotated retries (90°, 180°, 270°) for sideways/upside-down captures
+            // Pass 6: Inverted colors for white-on-black QR codes and dark-surface barcodes
+            val inverted = createInvertedBitmap(bitmap)
+            try {
+                val pass6 = processImage(scanner, InputImage.fromBitmap(inverted, 0))
+                if (pass6.isNotEmpty()) return pass6
+            } finally {
+                if (!inverted.isRecycled) inverted.recycle()
+            }
+
+            // Pass 7: Center-zoomed crop for small or distant codes in large photos
+            if (bitmap.width >= 500 && bitmap.height >= 500) {
+                val centerZoom = createCenterZoomBitmap(bitmap, fraction = 0.62f)
+                try {
+                    val pass7 = processImage(scanner, InputImage.fromBitmap(centerZoom, 0))
+                    if (pass7.isNotEmpty()) return pass7
+                } finally {
+                    if (!centerZoom.isRecycled && centerZoom !== bitmap) centerZoom.recycle()
+                }
+            }
+
+            // Pass 8: Rotated retries (90°, 180°, 270°) for sideways/upside-down captures
             for (angle in listOf(90f, 180f, 270f)) {
                 val rotated = rotateBitmap(bitmap, angle)
                 try {
@@ -345,6 +365,38 @@ class UniversalBarcodeScanner {
             val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
             out.setPixels(pixels, 0, w, 0, 0, w, h)
             return out
+        }
+
+        fun createInvertedBitmap(src: Bitmap): Bitmap {
+            val out = Bitmap.createBitmap(src.width, src.height, Bitmap.Config.ARGB_8888)
+            val canvas = Canvas(out)
+            val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+            val invertMatrix = ColorMatrix(
+                floatArrayOf(
+                    -1f, 0f, 0f, 0f, 255f,
+                    0f, -1f, 0f, 0f, 255f,
+                    0f, 0f, -1f, 0f, 255f,
+                    0f, 0f, 0f, 1f, 0f
+                )
+            )
+            paint.colorFilter = ColorMatrixColorFilter(invertMatrix)
+            canvas.drawBitmap(src, 0f, 0f, paint)
+            return out
+        }
+
+        fun createCenterZoomBitmap(src: Bitmap, fraction: Float = 0.62f): Bitmap {
+            val cropW = (src.width * fraction).toInt().coerceIn(100, src.width)
+            val cropH = (src.height * fraction).toInt().coerceIn(100, src.height)
+            val left = ((src.width - cropW) / 2).coerceIn(0, src.width - cropW)
+            val top = ((src.height - cropH) / 2).coerceIn(0, src.height - cropH)
+            val cropped = Bitmap.createBitmap(src, left, top, cropW, cropH)
+            val targetW = maxOf(cropW, 1280).coerceAtMost(2048)
+            val scale = targetW.toFloat() / cropW.coerceAtLeast(1)
+            val targetH = (cropH * scale).toInt().coerceAtLeast(1)
+            if (targetW == cropW) return cropped
+            val scaled = Bitmap.createScaledBitmap(cropped, targetW, targetH, true)
+            if (!cropped.isRecycled && cropped !== scaled) cropped.recycle()
+            return scaled
         }
     }
 }

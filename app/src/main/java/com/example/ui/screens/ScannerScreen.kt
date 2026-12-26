@@ -94,7 +94,8 @@ fun ScannerScreen(
     isScreenActive: Boolean = true,
     onModeChange: (ScanMode) -> Unit,
     onBarcodeDetected: (ScannedCodeResult) -> Unit,
-    onGalleryImagePicked: (Uri) -> Unit
+    onGalleryImagePicked: (Uri) -> Unit,
+    onShowMessage: (String) -> Unit = {}
 ) {
     val strings = LocalAppStrings.current
     val context = LocalContext.current
@@ -180,7 +181,8 @@ fun ScannerScreen(
                 onResultDetected = onBarcodeDetected,
                 onZoomRatioChanged = { zoomRatio = it },
                 onFocusStateChanged = { focusState = it },
-                onControlReady = { cameraControl = it }
+                onControlReady = { cameraControl = it },
+                onCameraError = onShowMessage
             )
 
             val primaryColor = MaterialTheme.colorScheme.primary

@@ -206,4 +206,24 @@ class SmartScanUnitTests {
         assertEquals("03 Mar 1996", parsed.dateOfBirth)
         assertEquals("123 456 7890", parsed.nidNumber)
     }
+
+    @Test
+    fun `parent name lines do not overwrite cardholder name and noised mrz parses`() {
+        val ocr = """
+            পিতার নাম: মোঃ করিম উদ্দিন
+            মাতার নাম: ফাতেমা বেগম
+            Father's Name: MD KARIM UDDIN
+            Mother's Name: FATEMA BEGUM
+            1<8GD234567890<1<<<<<<<<<<<<<<
+            9201053M3001012BGD<<<<<<<<<<<8
+            ISLAM<<RAFIQUL<<<<<<<<<<<<<<<<
+        """.trimIndent()
+        val parsed = BangladeshNidParser.parse(ocr)
+        assertEquals("", parsed.nameBangla)
+        assertEquals("RAFIQUL ISLAM", parsed.nameEnglish)
+        assertEquals("234 567 8901", parsed.nidNumber)
+        assertEquals("05 Jan 1992", parsed.dateOfBirth)
+        assertEquals("মোঃ করিম উদ্দিন", parsed.fatherName)
+        assertEquals("ফাতেমা বেগম", parsed.motherName)
+    }
 }

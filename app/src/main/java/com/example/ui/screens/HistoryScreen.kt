@@ -95,6 +95,8 @@ fun HistoryScreen(
                 }
             }.onSuccess {
                 onShowMessage("Exported JSON successfully")
+            }.onFailure { err ->
+                onShowMessage(err.localizedMessage ?: "Export failed")
             }
         }
     }
@@ -109,6 +111,8 @@ fun HistoryScreen(
                 }
             }.onSuccess {
                 onShowMessage("Exported CSV successfully")
+            }.onFailure { err ->
+                onShowMessage(err.localizedMessage ?: "Export failed")
             }
         }
     }
