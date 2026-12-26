@@ -46,11 +46,14 @@ data class ScannerUiState(
 )
 
 data class NidUiState(
+    val barcodeOnlyMode: Boolean = true,
     val sourceBitmap: Bitmap? = null,
     val cropQuad: ImagePerspectiveProcessor.CropQuad = ImagePerspectiveProcessor.CropQuad(),
     val enhanceEnabled: Boolean = true,
     val autoScanEnabled: Boolean = true,
     val isProcessing: Boolean = false,
+    val isScanningBarcodeImage: Boolean = false,
+    val barcodeScanError: String? = null,
     val nidData: BangladeshNidData? = null,
     val usedBengaliEngine: Boolean = false,
     val bengaliPackInstalled: Boolean = false,
@@ -301,12 +304,84 @@ class SmartScanViewModel(application: Application) : AndroidViewModel(applicatio
         _nidState.update { it.copy(enhanceEnabled = !it.enhanceEnabled) }
     }
 
+    fun setNidBarcodeOnlyMode(enabled: Boolean) {
+        _nidState.update {
+            it.copy(
+                barcodeOnlyMode = enabled,
+                barcodeScanError = null
+            )
+        }
+    }
+
+    fun onNidBarcodeDetected(result: ScannedCodeResult) {
+        if (_nidState.value.nidData != null && _nidState.value.barcodeOnlyMode) return
+        val prefs = preferences.value
+        feedbackManager.triggerScanFeedback(prefs.vibrateOnScan, prefs.beepOnScan)
+        val parsed = result.nidData ?: com.example.scanner.nid.BangladeshNidParser.parse(
+            ocrText = "",
+            barcodeText = result.rawValue,
+            barcodeFormat = result.format.displayName
+        )
+        _nidState.update {
+            it.copy(
+                nidData = parsed.copy(
+                    rawBarcodeText = parsed.rawBarcodeText.ifBlank { result.rawValue },
+                    barcodeFormat = parsed.barcodeFormat.ifBlank { result.format.displayName }
+                ),
+                usedBengaliEngine = false,
+                isScanningBarcodeImage = false,
+                barcodeScanError = null,
+                nidSavedNotice = false,
+                preDecodedBarcodeText = result.rawValue,
+                preDecodedBarcodeFormat = result.format.displayName
+            )
+        }
+    }
+
+    fun scanNidBarcodeFromUri(uri: Uri, notFoundMessage: String) {
+        viewModelScope.launch {
+            _nidState.update { it.copy(isScanningBarcodeImage = true, barcodeScanError = null) }
+            try {
+                val results = barcodeScanner.scanImageUri(
+                    context = app,
+                    uri = uri,
+                    mode = ScanMode.NID_BARCODE,
+                    tryCardStrips = true
+                )
+                val first = results.firstOrNull()?.result
+                if (first != null) {
+                    onNidBarcodeDetected(first)
+                } else {
+                    _nidState.update {
+                        it.copy(
+                            isScanningBarcodeImage = false,
+                            barcodeScanError = notFoundMessage
+                        )
+                    }
+                }
+            } catch (_: Exception) {
+                _nidState.update {
+                    it.copy(
+                        isScanningBarcodeImage = false,
+                        barcodeScanError = notFoundMessage
+                    )
+                }
+            }
+        }
+    }
+
+    fun clearNidBarcodeError() {
+        _nidState.update { it.copy(barcodeScanError = null) }
+    }
+
     fun clearNidSession() {
         _nidState.update {
             it.copy(
                 sourceBitmap = null,
                 nidData = null,
                 nidSavedNotice = false,
+                isScanningBarcodeImage = false,
+                barcodeScanError = null,
                 preDecodedBarcodeText = "",
                 preDecodedBarcodeFormat = ""
             )

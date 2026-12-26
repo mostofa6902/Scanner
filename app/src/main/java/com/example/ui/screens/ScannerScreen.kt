@@ -177,7 +177,7 @@ fun ScannerScreen(
                 autoZoomEnabled = autoZoomEnabled,
                 isAnalysisPaused = uiState.activeResult != null || uiState.multiDetectedCodes.isNotEmpty(),
                 isScreenActive = isScreenActive,
-                usePerformanceMode = false,
+                usePerformanceMode = true,
                 onResultDetected = onBarcodeDetected,
                 onZoomRatioChanged = { zoomRatio = it },
                 onFocusStateChanged = { focusState = it },

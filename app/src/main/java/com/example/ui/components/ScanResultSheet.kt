@@ -278,17 +278,22 @@ fun ScanResultSheet(
                 }
             }
 
-            // Raw Payload Box
+            // Raw Payload Box (sanitize binary <FP>/<ds> noise for NID PDF417 barcodes)
+            val displayPayload = if (result.contentType == SmartContentType.NID_SMART_CARD) {
+                com.example.scanner.nid.BangladeshNidParser.sanitizeReadableBarcode(result.rawValue)
+            } else {
+                result.rawValue
+            }
             Surface(
                 shape = MaterialTheme.shapes.medium,
                 color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f),
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Text(
-                    text = result.rawValue,
+                    text = displayPayload,
                     style = MaterialTheme.typography.bodyMedium.copy(fontFamily = JetBrainsMonoFontFamily),
                     color = MaterialTheme.colorScheme.onSurface,
-                    maxLines = 8,
+                    maxLines = 10,
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.padding(14.dp)
                 )

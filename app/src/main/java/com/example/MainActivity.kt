@@ -286,6 +286,12 @@ fun SmartScanRootApp(viewModel: SmartScanViewModel) {
                             NidScannerScreen(
                                 uiState = nidState,
                                 isScreenActive = isNidActive,
+                                onToggleBarcodeOnlyMode = viewModel::setNidBarcodeOnlyMode,
+                                onBarcodeDetected = viewModel::onNidBarcodeDetected,
+                                onPickBarcodeImageUri = { uri ->
+                                    viewModel.scanNidBarcodeFromUri(uri, strings.noBarcodeInImage)
+                                },
+                                onClearBarcodeError = viewModel::clearNidBarcodeError,
                                 onPickImageUri = viewModel::loadNidFromUri,
                                 onCaptureResult = { capture ->
                                     viewModel.setNidSourceBitmap(

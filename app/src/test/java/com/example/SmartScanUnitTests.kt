@@ -226,4 +226,27 @@ class SmartScanUnitTests {
         assertEquals("মোঃ করিম উদ্দিন", parsed.fatherName)
         assertEquals("ফাতেমা বেগম", parsed.motherName)
     }
+
+    @Test
+    fun `sanitizeReadableBarcode hides binary fp and ds blobs while preserving readable nid tags`() {
+        val raw = "<pin>19953214567890123</pin><name>MD MOSTOFA</name><DOB>1995-03-10</DOB><FP>%%%BINARY\u0003NOISE%%%</FP><ds>SIG\u0004DATA</ds>"
+        val clean = BangladeshNidParser.sanitizeReadableBarcode(raw)
+        assertTrue(clean.contains("<pin>19953214567890123</pin>"))
+        assertTrue(clean.contains("<name>MD MOSTOFA</name>"))
+        assertTrue(clean.contains("[binary omitted]"))
+        assertTrue(clean.contains("[signature omitted]"))
+        assertTrue(!clean.contains("%%%BINARY"))
+        assertTrue(!clean.contains("SIG"))
+    }
+
+    @Test
+    fun `classify pipe delimited keyed nid pdf417 payload`() {
+        val payload = "PIN:19982612345678901|NM:HASAN MAHMUD|DB:1998-07-21|BG:A+"
+        val classified = SmartContentClassifier.classify(payload, BarcodeFormatType.PDF417)
+        assertEquals(SmartContentType.NID_SMART_CARD, classified.contentType)
+        assertEquals("19982612345678901", classified.nidData?.nidNumber)
+        assertEquals("HASAN MAHMUD", classified.nidData?.nameEnglish)
+        assertEquals("21 Jul 1998", classified.nidData?.dateOfBirth)
+        assertEquals("A+", classified.nidData?.bloodGroup)
+    }
 }

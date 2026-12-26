@@ -27,6 +27,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
@@ -56,6 +57,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
@@ -64,6 +66,9 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.SegmentedButton
+import androidx.compose.material3.SegmentedButtonDefaults
+import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -91,6 +96,11 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -98,13 +108,19 @@ import androidx.compose.material.icons.filled.CenterFocusStrong
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.example.domain.model.BangladeshNidData
+import com.example.domain.model.ScannedCodeResult
 import com.example.localization.LocalAppStrings
+import com.example.scanner.barcode.ScanMode
+import com.example.scanner.nid.BangladeshNidParser
 import com.example.scanner.nid.ImagePerspectiveProcessor
 import com.example.ui.NidUiState
+import com.example.ui.components.CameraBarcodeScannerView
 import com.example.ui.components.CameraControlHandle
 import com.example.ui.components.FocusVisualState
 import com.example.ui.components.FocusVisualStatus
@@ -117,11 +133,15 @@ import kotlinx.coroutines.delay
 import kotlin.math.abs
 import kotlin.math.hypot
 
-@OptIn(ExperimentalLayoutApi::class)
+@OptIn(ExperimentalLayoutApi::class, ExperimentalMaterial3Api::class)
 @Composable
 fun NidScannerScreen(
     uiState: NidUiState,
     isScreenActive: Boolean = true,
+    onToggleBarcodeOnlyMode: (Boolean) -> Unit,
+    onBarcodeDetected: (ScannedCodeResult) -> Unit,
+    onPickBarcodeImageUri: (Uri) -> Unit,
+    onClearBarcodeError: () -> Unit,
     onPickImageUri: (Uri) -> Unit,
     onCaptureResult: (NidCaptureResult) -> Unit,
     onToggleAutoScan: () -> Unit,
@@ -184,6 +204,25 @@ fun NidScannerScreen(
         hasCameraPermission = granted
     }
 
+    var showFullRawBarcode by remember { mutableStateOf(false) }
+
+    val barcodePhotoPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia()
+    ) { uri ->
+        if (uri != null) onPickBarcodeImageUri(uri)
+    }
+
+    val laserTransition = rememberInfiniteTransition(label = "nid_barcode_laser")
+    val laserProgress by laserTransition.animateFloat(
+        initialValue = 0f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(1400, easing = LinearEasing),
+            repeatMode = RepeatMode.Reverse
+        ),
+        label = "nid_laser"
+    )
+
     val photoPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickVisualMedia()
     ) { uri ->
@@ -191,7 +230,9 @@ fun NidScannerScreen(
     }
 
     Box(
-        modifier = Modifier.fillMaxSize(),
+        modifier = Modifier
+            .fillMaxSize()
+            .statusBarsPadding(),
         contentAlignment = Alignment.TopCenter
     ) {
         Column(
@@ -224,14 +265,17 @@ fun NidScannerScreen(
                         style = MaterialTheme.typography.headlineSmall
                     )
                     Text(
-                        text = strings.nidSubtitle,
+                        text = if (uiState.barcodeOnlyMode) strings.nidBarcodeModeSubtitle else strings.nidSubtitle,
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
-                if (uiState.sourceBitmap != null) {
+                if (uiState.sourceBitmap != null || uiState.nidData != null) {
                     IconButton(
-                        onClick = onClearSession,
+                        onClick = {
+                            showFullRawBarcode = false
+                            onClearSession()
+                        },
                         modifier = Modifier.testTag("nid_clear_session_button")
                     ) {
                         Icon(Icons.Default.Close, contentDescription = "Reset card")
@@ -239,164 +283,169 @@ fun NidScannerScreen(
                 }
             }
 
-            // Bengali OCR Pack Status Card
-            Card(
-                colors = CardDefaults.cardColors(
-                    containerColor = if (uiState.bengaliPackInstalled) {
-                        MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f)
-                    } else {
-                        MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.65f)
-                    }
-                ),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Column(
-                    modifier = Modifier.padding(14.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
+            // Instant Barcode vs Optional Card OCR Mode Switcher
+            SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                SegmentedButton(
+                    selected = uiState.barcodeOnlyMode,
+                    onClick = {
+                        onToggleBarcodeOnlyMode(true)
+                        torchEnabled = false
+                    },
+                    shape = SegmentedButtonDefaults.itemShape(index = 0, count = 2),
+                    modifier = Modifier.testTag("nid_mode_barcode_button")
                 ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        Icon(
-                            imageVector = if (uiState.bengaliPackInstalled) Icons.Default.CheckCircle else Icons.Default.Translate,
-                            contentDescription = null,
-                            tint = if (uiState.bengaliPackInstalled) {
-                                MaterialTheme.colorScheme.primary
-                            } else {
-                                MaterialTheme.colorScheme.secondary
-                            }
-                        )
-                        Text(
-                            text = if (uiState.bengaliPackInstalled) strings.bengaliPackReady else strings.bengaliPackMissing,
-                            style = MaterialTheme.typography.bodySmall,
-                            modifier = Modifier.weight(1f)
-                        )
-                    }
-                    if (!uiState.bengaliPackInstalled) {
-                        if (uiState.isDownloadingPack) {
-                            LinearProgressIndicator(
-                                progress = { uiState.packDownloadProgress },
-                                modifier = Modifier.fillMaxWidth()
-                            )
-                            Text(
-                                text = "${strings.downloadingPack} ${(uiState.packDownloadProgress * 100).toInt()}%",
-                                style = MaterialTheme.typography.labelSmall
-                            )
-                        } else {
-                            FilledTonalButton(
-                                onClick = onDownloadBengaliPack,
-                                modifier = Modifier.testTag("nid_download_bengali_pack")
-                            ) {
-                                Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(18.dp))
-                                Spacer(Modifier.width(8.dp))
-                                Text(strings.downloadBengaliPack)
-                            }
-                        }
-                        uiState.packError?.let { err ->
-                            Text(
-                                text = err,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.error
-                            )
-                        }
-                    }
+                    Icon(Icons.Default.QrCode2, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text(strings.nidModeBarcode)
+                }
+                SegmentedButton(
+                    selected = !uiState.barcodeOnlyMode,
+                    onClick = {
+                        onToggleBarcodeOnlyMode(false)
+                        torchEnabled = false
+                    },
+                    shape = SegmentedButtonDefaults.itemShape(index = 1, count = 2),
+                    modifier = Modifier.testTag("nid_mode_ocr_button")
+                ) {
+                    Icon(Icons.Default.Badge, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text(strings.nidModeOcr)
                 }
             }
 
-            // Step A: Camera Capture or Gallery Picker (when no image is loaded)
-            if (uiState.sourceBitmap == null) {
-                Card(
-                    shape = MaterialTheme.shapes.large,
-                    colors = CardDefaults.cardColors(containerColor = Color.Black),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .aspectRatio(1.28f)
+            if (uiState.barcodeOnlyMode) {
+                // Status pill for instant barcode mode (no Bengali OCR pack download required!)
+                Surface(
+                    shape = MaterialTheme.shapes.medium,
+                    color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f),
+                    modifier = Modifier.fillMaxWidth()
                 ) {
-                    Box(modifier = Modifier.fillMaxSize()) {
-                        if (hasCameraPermission && isScreenActive) {
-                            NidCameraCaptureView(
-                                modifier = Modifier.fillMaxSize(),
-                                torchEnabled = torchEnabled,
-                                autoScanEnabled = uiState.autoScanEnabled,
-                                isScreenActive = isScreenActive,
-                                onCaptureReady = { captureAction = it },
-                                onControlReady = { cameraControl = it },
-                                onZoomRatioChanged = { zoomRatio = it },
-                                onFocusStateChanged = { focusState = it },
-                                onAutoDetectHighlight = { autoDetectHighlight = it },
-                                onImageCaptured = { capture ->
-                                    autoDetectHighlight = false
-                                    onCaptureResult(capture)
-                                },
-                                onCaptureError = {
-                                    autoDetectHighlight = false
-                                    onShowMessage(it)
-                                }
-                            )
-                            // ID-1 CR80 Card Alignment Frame
-                            val frameColor = if (autoDetectHighlight) Color(0xFF2EE5A8) else MaterialTheme.colorScheme.primary
-                            Canvas(modifier = Modifier.fillMaxSize()) {
-                                val cardW = size.width * 0.88f
-                                val cardH = cardW / 1.56f
-                                val left = (size.width - cardW) / 2f
-                                val top = (size.height - cardH) / 2f
-                                drawRoundRect(
-                                    color = frameColor,
-                                    topLeft = Offset(left, top),
-                                    size = Size(cardW, cardH),
-                                    cornerRadius = CornerRadius(16.dp.toPx(), 16.dp.toPx()),
-                                    style = Stroke(width = if (autoDetectHighlight) 4.5.dp.toPx() else 3.dp.toPx())
-                                )
-                            }
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.CheckCircle,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Text(
+                            text = strings.nidBarcodeReadyBadge,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer
+                        )
+                    }
+                }
 
-                            // Animated Tap-to-Focus Ring
-                            androidx.compose.animation.AnimatedVisibility(
-                                visible = focusState != null,
-                                enter = fadeIn(tween(110)),
-                                exit = fadeOut(tween(240))
-                            ) {
-                                val state = focusState
-                                if (state != null) {
-                                    val ringColor = when (state.status) {
-                                        FocusVisualStatus.FOCUSING -> Color(0xFFFFD54F)
-                                        FocusVisualStatus.LOCKED -> Color(0xFF2EE5A8)
-                                        FocusVisualStatus.FAILED -> Color(0xFFFF6B6B)
-                                    }
-                                    Canvas(modifier = Modifier.fillMaxSize()) {
-                                        drawCircle(
-                                            color = ringColor,
-                                            radius = 28.dp.toPx(),
-                                            center = state.offset,
-                                            style = Stroke(width = 2.6.dp.toPx())
-                                        )
-                                        drawCircle(
-                                            color = ringColor.copy(alpha = 0.7f),
-                                            radius = 3.dp.toPx(),
-                                            center = state.offset
-                                        )
-                                    }
-                                }
-                            }
-
-                            // Top live status + Auto-Scan toggle + Focus + Torch
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .align(Alignment.TopCenter)
-                                    .padding(10.dp),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                FilterChip(
-                                    selected = uiState.autoScanEnabled,
-                                    onClick = onToggleAutoScan,
-                                    label = { Text(strings.nidAutoScanToggle) }
+                // Live Instant Barcode Scanner Viewfinder (shown until a barcode is decoded)
+                if (uiState.nidData == null) {
+                    Card(
+                        shape = MaterialTheme.shapes.large,
+                        colors = CardDefaults.cardColors(containerColor = Color.Black),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .aspectRatio(1.18f)
+                    ) {
+                        Box(modifier = Modifier.fillMaxSize()) {
+                            if (hasCameraPermission && isScreenActive) {
+                                CameraBarcodeScannerView(
+                                    modifier = Modifier.fillMaxSize(),
+                                    scanMode = ScanMode.NID_BARCODE,
+                                    useFrontCamera = false,
+                                    torchEnabled = torchEnabled,
+                                    autoZoomEnabled = false,
+                                    isAnalysisPaused = uiState.isScanningBarcodeImage || uiState.nidData != null,
+                                    isScreenActive = isScreenActive,
+                                    usePerformanceMode = false,
+                                    onResultDetected = onBarcodeDetected,
+                                    onZoomRatioChanged = { zoomRatio = it },
+                                    onFocusStateChanged = { focusState = it },
+                                    onControlReady = { cameraControl = it },
+                                    onCameraError = onShowMessage
                                 )
 
+                                // Wide unobstructed PDF417 / QR Barcode guide frame
+                                val primaryColor = MaterialTheme.colorScheme.primary
+                                Canvas(modifier = Modifier.fillMaxSize()) {
+                                    val boxW = size.width * 0.90f
+                                    val boxH = size.height * 0.48f
+                                    val left = (size.width - boxW) / 2f
+                                    val top = (size.height - boxH) / 2f
+                                    val right = left + boxW
+                                    val bottom = top + boxH
+                                    val cornerLen = 26.dp.toPx()
+                                    val stroke = 3.5.dp.toPx()
+
+                                    listOf(
+                                        Offset(left, top) to Offset(left + cornerLen, top),
+                                        Offset(left, top) to Offset(left, top + cornerLen),
+                                        Offset(right, top) to Offset(right - cornerLen, top),
+                                        Offset(right, top) to Offset(right, top + cornerLen),
+                                        Offset(left, bottom) to Offset(left + cornerLen, bottom),
+                                        Offset(left, bottom) to Offset(left, bottom - cornerLen),
+                                        Offset(right, bottom) to Offset(right - cornerLen, bottom),
+                                        Offset(right, bottom) to Offset(right, bottom - cornerLen)
+                                    ).forEach { (start, end) ->
+                                        drawLine(
+                                            color = primaryColor,
+                                            start = start,
+                                            end = end,
+                                            strokeWidth = stroke,
+                                            cap = StrokeCap.Round
+                                        )
+                                    }
+
+                                    val laserY = top + 12.dp.toPx() + (boxH - 24.dp.toPx()) * laserProgress
+                                    drawLine(
+                                        brush = Brush.horizontalGradient(
+                                            listOf(Color.Transparent, primaryColor, Color.Transparent),
+                                            startX = left,
+                                            endX = right
+                                        ),
+                                        start = Offset(left + 10f, laserY),
+                                        end = Offset(right - 10f, laserY),
+                                        strokeWidth = 2.5.dp.toPx()
+                                    )
+                                }
+
+                                // Animated Tap-to-Focus Ring
+                                androidx.compose.animation.AnimatedVisibility(
+                                    visible = focusState != null,
+                                    enter = fadeIn(tween(110)),
+                                    exit = fadeOut(tween(240))
+                                ) {
+                                    val state = focusState
+                                    if (state != null) {
+                                        val ringColor = when (state.status) {
+                                            FocusVisualStatus.FOCUSING -> Color(0xFFFFD54F)
+                                            FocusVisualStatus.LOCKED -> Color(0xFF2EE5A8)
+                                            FocusVisualStatus.FAILED -> Color(0xFFFF6B6B)
+                                        }
+                                        Canvas(modifier = Modifier.fillMaxSize()) {
+                                            drawCircle(
+                                                color = ringColor,
+                                                radius = 28.dp.toPx(),
+                                                center = state.offset,
+                                                style = Stroke(width = 2.6.dp.toPx())
+                                            )
+                                            drawCircle(
+                                                color = ringColor.copy(alpha = 0.7f),
+                                                radius = 3.dp.toPx(),
+                                                center = state.offset
+                                            )
+                                        }
+                                    }
+                                }
+
+                                // Compact Focus + Torch buttons in top-right corner ONLY (never covering the barcode!)
                                 Surface(
                                     shape = CircleShape,
-                                    color = Color.Black.copy(alpha = 0.6f)
+                                    color = Color.Black.copy(alpha = 0.58f),
+                                    modifier = Modifier
+                                        .align(Alignment.TopEnd)
+                                        .padding(10.dp)
                                 ) {
                                     Row(verticalAlignment = Alignment.CenterVertically) {
                                         IconButton(
@@ -422,132 +471,454 @@ fun NidScannerScreen(
                                         }
                                     }
                                 }
+                            } else if (!hasCameraPermission) {
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .padding(20.dp),
+                                    verticalArrangement = Arrangement.Center,
+                                    horizontalAlignment = Alignment.CenterHorizontally
+                                ) {
+                                    Text(
+                                        text = strings.cameraPermissionTitle,
+                                        style = MaterialTheme.typography.titleMedium,
+                                        color = Color.White
+                                    )
+                                    Spacer(Modifier.height(8.dp))
+                                    Button(
+                                        onClick = { permissionLauncher.launch(Manifest.permission.CAMERA) }
+                                    ) {
+                                        Text(strings.grantCameraPermission)
+                                    }
+                                }
                             }
 
-                            // Bottom zoom pills + live auto-scan / focus status banner
-                            Column(
-                                modifier = Modifier
-                                    .align(Alignment.BottomCenter)
-                                    .padding(bottom = 8.dp, start = 12.dp, end = 12.dp),
-                                horizontalAlignment = Alignment.CenterHorizontally,
-                                verticalArrangement = Arrangement.spacedBy(4.dp)
-                            ) {
-                                Surface(
-                                    shape = CircleShape,
-                                    color = Color.Black.copy(alpha = 0.58f)
+                            if (uiState.isScanningBarcodeImage) {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .background(Color.Black.copy(alpha = 0.6f)),
+                                    contentAlignment = Alignment.Center
                                 ) {
-                                    Row(
-                                        modifier = Modifier.padding(horizontal = 4.dp),
-                                        verticalAlignment = Alignment.CenterVertically
-                                    ) {
-                                        listOf(1.0f, 1.5f, 2.0f).forEach { preset ->
-                                            val isActive = abs(zoomRatio - preset) < 0.2f
-                                            TextButton(
-                                                onClick = { cameraControl.setZoomRatio(preset) },
-                                                modifier = Modifier.size(width = 48.dp, height = 48.dp)
-                                            ) {
-                                                Text(
-                                                    text = if (preset == 1.5f) "1.5x" else "${preset.toInt()}x",
-                                                    color = if (isActive) MaterialTheme.colorScheme.primary else Color.White,
-                                                    fontWeight = if (isActive) FontWeight.Bold else FontWeight.Normal,
-                                                    style = MaterialTheme.typography.labelSmall
-                                                )
-                                            }
+                                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                        CircularProgressIndicator(color = MaterialTheme.colorScheme.primary)
+                                        Spacer(Modifier.height(8.dp))
+                                        Text(strings.scanningImageProgress, color = Color.White)
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Zoom presets & Focus hint placed BELOW the viewfinder so they NEVER obscure the barcode!
+                    if (hasCameraPermission) {
+                        Column(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Surface(
+                                shape = CircleShape,
+                                color = MaterialTheme.colorScheme.surfaceVariant
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    listOf(1.0f, 1.5f, 2.0f, 3.0f).forEach { preset ->
+                                        val isActive = abs(zoomRatio - preset) < 0.2f
+                                        TextButton(
+                                            onClick = { cameraControl.setZoomRatio(preset) },
+                                            modifier = Modifier.size(width = 52.dp, height = 48.dp)
+                                        ) {
+                                            Text(
+                                                text = if (preset == 1.5f) "1.5x" else "${preset.toInt()}x",
+                                                color = if (isActive) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                                fontWeight = if (isActive) FontWeight.Bold else FontWeight.Normal,
+                                                style = MaterialTheme.typography.labelMedium
+                                            )
                                         }
                                     }
                                 }
+                            }
 
-                                val bannerText = when {
-                                    autoDetectHighlight -> strings.nidAutoScanDetected
-                                    focusState?.status == FocusVisualStatus.FOCUSING -> strings.focusingLabel
-                                    focusState?.status == FocusVisualStatus.LOCKED -> strings.focusLockedLabel
-                                    focusState?.status == FocusVisualStatus.FAILED -> strings.focusFailedHint
-                                    else -> strings.tapToFocusNidHint
+                            val bannerText = when (focusState?.status) {
+                                FocusVisualStatus.FOCUSING -> strings.focusingLabel
+                                FocusVisualStatus.LOCKED -> strings.focusLockedLabel
+                                FocusVisualStatus.FAILED -> strings.focusFailedHint
+                                null -> strings.nidBarcodeAutoHint
+                            }
+                            Text(
+                                text = bannerText,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = if (focusState?.status == FocusVisualStatus.LOCKED) {
+                                    MaterialTheme.colorScheme.primary
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
                                 }
-                                Surface(
-                                    shape = CircleShape,
-                                    color = when {
-                                        autoDetectHighlight -> MaterialTheme.colorScheme.primary.copy(alpha = 0.92f)
-                                        focusState?.status == FocusVisualStatus.LOCKED -> Color(0xFF0A4733).copy(alpha = 0.90f)
-                                        else -> Color.Black.copy(alpha = 0.65f)
-                                    }
-                                ) {
-                                    Text(
-                                        text = bannerText,
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = if (autoDetectHighlight) MaterialTheme.colorScheme.onPrimary else Color.White,
-                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp)
+                            )
+                        }
+                    }
+
+                    uiState.barcodeScanError?.let { err ->
+                        Surface(
+                            shape = MaterialTheme.shapes.medium,
+                            color = MaterialTheme.colorScheme.errorContainer,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Icon(
+                                    Icons.Default.Info,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.onErrorContainer,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Text(
+                                    text = err,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onErrorContainer,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                IconButton(onClick = onClearBarcodeError) {
+                                    Icon(
+                                        Icons.Default.Close,
+                                        contentDescription = "Dismiss",
+                                        tint = MaterialTheme.colorScheme.onErrorContainer
                                     )
                                 }
                             }
-                        } else if (!hasCameraPermission) {
-                            Column(
-                                modifier = Modifier
-                                    .fillMaxSize()
-                                    .padding(20.dp),
-                                verticalArrangement = Arrangement.Center,
-                                horizontalAlignment = Alignment.CenterHorizontally
-                            ) {
-                                Text(
-                                    text = strings.cameraPermissionTitle,
-                                    style = MaterialTheme.typography.titleMedium,
-                                    color = Color.White
-                                )
-                                Spacer(Modifier.height(8.dp))
-                                Button(
-                                    onClick = { permissionLauncher.launch(Manifest.permission.CAMERA) }
-                                ) {
-                                    Text(strings.grantCameraPermission)
+                        }
+                    }
+
+                    FilledTonalButton(
+                        onClick = {
+                            barcodePhotoPickerLauncher.launch(
+                                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                            )
+                        },
+                        enabled = !uiState.isScanningBarcodeImage,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("nid_pick_barcode_image_button"),
+                        contentPadding = PaddingValues(vertical = 14.dp)
+                    ) {
+                        Icon(Icons.Default.PhotoLibrary, contentDescription = null, modifier = Modifier.size(20.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text(strings.pickBarcodeImage)
+                    }
+                }
+            } else {
+                // Optional Card OCR Mode (Bengali + English text extraction)
+                Card(
+                    colors = CardDefaults.cardColors(
+                        containerColor = if (uiState.bengaliPackInstalled) {
+                            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f)
+                        } else {
+                            MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.65f)
+                        }
+                    ),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Icon(
+                                imageVector = if (uiState.bengaliPackInstalled) Icons.Default.CheckCircle else Icons.Default.Translate,
+                                contentDescription = null,
+                                tint = if (uiState.bengaliPackInstalled) {
+                                    MaterialTheme.colorScheme.primary
+                                } else {
+                                    MaterialTheme.colorScheme.secondary
                                 }
+                            )
+                            Text(
+                                text = if (uiState.bengaliPackInstalled) strings.bengaliPackReady else strings.bengaliPackMissing,
+                                style = MaterialTheme.typography.bodySmall,
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+                        if (!uiState.bengaliPackInstalled) {
+                            if (uiState.isDownloadingPack) {
+                                LinearProgressIndicator(
+                                    progress = { uiState.packDownloadProgress },
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                                Text(
+                                    text = "${strings.downloadingPack} ${(uiState.packDownloadProgress * 100).toInt()}%",
+                                    style = MaterialTheme.typography.labelSmall
+                                )
+                            } else {
+                                FilledTonalButton(
+                                    onClick = onDownloadBengaliPack,
+                                    modifier = Modifier.testTag("nid_download_bengali_pack")
+                                ) {
+                                    Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(18.dp))
+                                    Spacer(Modifier.width(8.dp))
+                                    Text(strings.downloadBengaliPack)
+                                }
+                            }
+                            uiState.packError?.let { err ->
+                                Text(
+                                    text = err,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.error
+                                )
                             }
                         }
                     }
                 }
 
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(12.dp)
-                ) {
-                    Button(
-                        onClick = {
-                            if (hasCameraPermission) {
-                                val action = captureAction
-                                if (action != null) {
-                                    action()
-                                } else {
-                                    onShowMessage(strings.cameraInitializing)
-                                }
-                            } else {
-                                permissionLauncher.launch(Manifest.permission.CAMERA)
-                            }
-                        },
+                // Step A: Camera Capture or Gallery Picker (when no image is loaded)
+                if (uiState.sourceBitmap == null) {
+                    Card(
+                        shape = MaterialTheme.shapes.large,
+                        colors = CardDefaults.cardColors(containerColor = Color.Black),
                         modifier = Modifier
-                            .weight(1f)
-                            .testTag("nid_capture_button"),
-                        contentPadding = PaddingValues(vertical = 14.dp)
+                            .fillMaxWidth()
+                            .aspectRatio(1.28f)
                     ) {
-                        Icon(Icons.Default.CameraAlt, contentDescription = null, modifier = Modifier.size(20.dp))
-                        Spacer(Modifier.width(8.dp))
-                        Text(strings.captureNidPhoto)
+                        Box(modifier = Modifier.fillMaxSize()) {
+                            if (hasCameraPermission && isScreenActive) {
+                                NidCameraCaptureView(
+                                    modifier = Modifier.fillMaxSize(),
+                                    torchEnabled = torchEnabled,
+                                    autoScanEnabled = uiState.autoScanEnabled,
+                                    isScreenActive = isScreenActive,
+                                    onCaptureReady = { captureAction = it },
+                                    onControlReady = { cameraControl = it },
+                                    onZoomRatioChanged = { zoomRatio = it },
+                                    onFocusStateChanged = { focusState = it },
+                                    onAutoDetectHighlight = { autoDetectHighlight = it },
+                                    onImageCaptured = { capture ->
+                                        autoDetectHighlight = false
+                                        onCaptureResult(capture)
+                                    },
+                                    onCaptureError = {
+                                        autoDetectHighlight = false
+                                        onShowMessage(it)
+                                    }
+                                )
+                                // ID-1 CR80 Card Alignment Frame
+                                val frameColor = if (autoDetectHighlight) Color(0xFF2EE5A8) else MaterialTheme.colorScheme.primary
+                                Canvas(modifier = Modifier.fillMaxSize()) {
+                                    val cardW = size.width * 0.88f
+                                    val cardH = cardW / 1.56f
+                                    val left = (size.width - cardW) / 2f
+                                    val top = (size.height - cardH) / 2f
+                                    drawRoundRect(
+                                        color = frameColor,
+                                        topLeft = Offset(left, top),
+                                        size = Size(cardW, cardH),
+                                        cornerRadius = CornerRadius(16.dp.toPx(), 16.dp.toPx()),
+                                        style = Stroke(width = if (autoDetectHighlight) 4.5.dp.toPx() else 3.dp.toPx())
+                                    )
+                                }
+
+                                // Animated Tap-to-Focus Ring
+                                androidx.compose.animation.AnimatedVisibility(
+                                    visible = focusState != null,
+                                    enter = fadeIn(tween(110)),
+                                    exit = fadeOut(tween(240))
+                                ) {
+                                    val state = focusState
+                                    if (state != null) {
+                                        val ringColor = when (state.status) {
+                                            FocusVisualStatus.FOCUSING -> Color(0xFFFFD54F)
+                                            FocusVisualStatus.LOCKED -> Color(0xFF2EE5A8)
+                                            FocusVisualStatus.FAILED -> Color(0xFFFF6B6B)
+                                        }
+                                        Canvas(modifier = Modifier.fillMaxSize()) {
+                                            drawCircle(
+                                                color = ringColor,
+                                                radius = 28.dp.toPx(),
+                                                center = state.offset,
+                                                style = Stroke(width = 2.6.dp.toPx())
+                                            )
+                                            drawCircle(
+                                                color = ringColor.copy(alpha = 0.7f),
+                                                radius = 3.dp.toPx(),
+                                                center = state.offset
+                                            )
+                                        }
+                                    }
+                                }
+
+                                // Top Auto-Scan toggle + Focus + Torch (cleanly tucked at top edges)
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .align(Alignment.TopCenter)
+                                        .padding(10.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    FilterChip(
+                                        selected = uiState.autoScanEnabled,
+                                        onClick = onToggleAutoScan,
+                                        label = { Text(strings.nidAutoScanToggle) }
+                                    )
+
+                                    Surface(
+                                        shape = CircleShape,
+                                        color = Color.Black.copy(alpha = 0.6f)
+                                    ) {
+                                        Row(verticalAlignment = Alignment.CenterVertically) {
+                                            IconButton(
+                                                onClick = { cameraControl.focusCenter() },
+                                                enabled = cameraControl.isReady,
+                                                modifier = Modifier.testTag("nid_refocus_button")
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Default.CenterFocusStrong,
+                                                    contentDescription = strings.refocusButton,
+                                                    tint = Color.White
+                                                )
+                                            }
+                                            IconButton(
+                                                onClick = { torchEnabled = !torchEnabled },
+                                                modifier = Modifier.testTag("nid_torch_button")
+                                            ) {
+                                                Icon(
+                                                    imageVector = if (torchEnabled) Icons.Default.FlashOn else Icons.Default.FlashOff,
+                                                    contentDescription = strings.torchOn,
+                                                    tint = if (torchEnabled) MaterialTheme.colorScheme.primary else Color.White
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            } else if (!hasCameraPermission) {
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .padding(20.dp),
+                                    verticalArrangement = Arrangement.Center,
+                                    horizontalAlignment = Alignment.CenterHorizontally
+                                ) {
+                                    Text(
+                                        text = strings.cameraPermissionTitle,
+                                        style = MaterialTheme.typography.titleMedium,
+                                        color = Color.White
+                                    )
+                                    Spacer(Modifier.height(8.dp))
+                                    Button(
+                                        onClick = { permissionLauncher.launch(Manifest.permission.CAMERA) }
+                                    ) {
+                                        Text(strings.grantCameraPermission)
+                                    }
+                                }
+                            }
+                        }
                     }
 
-                    FilledTonalButton(
-                        onClick = {
-                            photoPickerLauncher.launch(
-                                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                    // Zoom pills & focus hint placed BELOW the camera preview card so they NEVER block the card barcode!
+                    if (hasCameraPermission) {
+                        Column(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Surface(
+                                shape = CircleShape,
+                                color = MaterialTheme.colorScheme.surfaceVariant
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    listOf(1.0f, 1.5f, 2.0f).forEach { preset ->
+                                        val isActive = abs(zoomRatio - preset) < 0.2f
+                                        TextButton(
+                                            onClick = { cameraControl.setZoomRatio(preset) },
+                                            modifier = Modifier.size(width = 52.dp, height = 48.dp)
+                                        ) {
+                                            Text(
+                                                text = if (preset == 1.5f) "1.5x" else "${preset.toInt()}x",
+                                                color = if (isActive) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                                fontWeight = if (isActive) FontWeight.Bold else FontWeight.Normal,
+                                                style = MaterialTheme.typography.labelMedium
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+
+                            val bannerText = when {
+                                autoDetectHighlight -> strings.nidAutoScanDetected
+                                focusState?.status == FocusVisualStatus.FOCUSING -> strings.focusingLabel
+                                focusState?.status == FocusVisualStatus.LOCKED -> strings.focusLockedLabel
+                                focusState?.status == FocusVisualStatus.FAILED -> strings.focusFailedHint
+                                else -> strings.tapToFocusNidHint
+                            }
+                            Text(
+                                text = bannerText,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = if (autoDetectHighlight || focusState?.status == FocusVisualStatus.LOCKED) {
+                                    MaterialTheme.colorScheme.primary
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                }
                             )
-                        },
-                        modifier = Modifier
-                            .weight(1f)
-                            .testTag("nid_pick_image_button"),
-                        contentPadding = PaddingValues(vertical = 14.dp)
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
-                        Icon(Icons.Default.PhotoLibrary, contentDescription = null, modifier = Modifier.size(20.dp))
-                        Spacer(Modifier.width(8.dp))
-                        Text(strings.uploadNidImage)
+                        Button(
+                            onClick = {
+                                if (hasCameraPermission) {
+                                    val action = captureAction
+                                    if (action != null) {
+                                        action()
+                                    } else {
+                                        onShowMessage(strings.cameraInitializing)
+                                    }
+                                } else {
+                                    permissionLauncher.launch(Manifest.permission.CAMERA)
+                                }
+                            },
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("nid_capture_button"),
+                            contentPadding = PaddingValues(vertical = 14.dp)
+                        ) {
+                            Icon(Icons.Default.CameraAlt, contentDescription = null, modifier = Modifier.size(20.dp))
+                            Spacer(Modifier.width(8.dp))
+                            Text(strings.captureNidPhoto)
+                        }
+
+                        FilledTonalButton(
+                            onClick = {
+                                photoPickerLauncher.launch(
+                                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                                )
+                            },
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("nid_pick_image_button"),
+                            contentPadding = PaddingValues(vertical = 14.dp)
+                        ) {
+                            Icon(Icons.Default.PhotoLibrary, contentDescription = null, modifier = Modifier.size(20.dp))
+                            Spacer(Modifier.width(8.dp))
+                            Text(strings.uploadNidImage)
+                        }
                     }
                 }
-            } else {
+            }
+
+            // Step B: Interactive Perspective Cropper (only shown in Card OCR mode when a photo is captured)
+            if (!uiState.barcodeOnlyMode && uiState.sourceBitmap != null) {
                 // Step B: Interactive Perspective Cropper, Rotation & Enhancement
                 Text(
                     text = strings.cropAndEnhanceTitle,
@@ -639,6 +1010,9 @@ fun NidScannerScreen(
             // Step C: Extracted Editable NID Fields
             uiState.nidData?.let { nid ->
                 if (nid.rawBarcodeText.isNotBlank()) {
+                    val sanitizedPayload = remember(nid.rawBarcodeText) {
+                        BangladeshNidParser.sanitizeReadableBarcode(nid.rawBarcodeText)
+                    }
                     Card(
                         colors = CardDefaults.cardColors(
                             containerColor = MaterialTheme.colorScheme.tertiaryContainer
@@ -647,7 +1021,7 @@ fun NidScannerScreen(
                     ) {
                         Column(
                             modifier = Modifier.padding(14.dp),
-                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
@@ -661,13 +1035,27 @@ fun NidScannerScreen(
                                 Text(
                                     text = "${strings.nidBarcodeDetected} (${nid.barcodeFormat})",
                                     style = MaterialTheme.typography.titleSmall,
-                                    fontWeight = FontWeight.Bold
+                                    fontWeight = FontWeight.Bold,
+                                    modifier = Modifier.weight(1f)
                                 )
                             }
                             Text(
-                                text = nid.rawBarcodeText,
+                                text = strings.rawBarcodeContentLabel,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onTertiaryContainer.copy(alpha = 0.78f)
+                            )
+                            Text(
+                                text = if (showFullRawBarcode) nid.rawBarcodeText else sanitizedPayload,
                                 style = MaterialTheme.typography.bodySmall.copy(fontFamily = JetBrainsMonoFontFamily)
                             )
+                            if (sanitizedPayload != nid.rawBarcodeText) {
+                                TextButton(
+                                    onClick = { showFullRawBarcode = !showFullRawBarcode },
+                                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 2.dp)
+                                ) {
+                                    Text(if (showFullRawBarcode) strings.hideRawBarcode else strings.showRawBarcode)
+                                }
+                            }
                         }
                     }
                 }

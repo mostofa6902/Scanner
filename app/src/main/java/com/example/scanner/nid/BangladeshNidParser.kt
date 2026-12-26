@@ -78,6 +78,20 @@ object BangladeshNidParser {
     }
 
     /**
+     * Returns a clean, human-readable version of a decoded NID PDF417/QR barcode payload,
+     * omitting raw binary fingerprint (<FP>) and signature (<ds>) byte blobs and control characters.
+     */
+    fun sanitizeReadableBarcode(raw: String): String {
+        if (raw.isBlank()) return ""
+        return raw
+            .replace(Regex("<FP>.*?</FP>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)), "<FP>[binary omitted]</FP>")
+            .replace(Regex("<ds>.*?</ds>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)), "<ds>[signature omitted]</ds>")
+            .replace(Regex("[\\u0000-\\u0008\\u000B\\u000C\\u000E-\\u001F\\uFFFD]"), " ")
+            .replace(Regex(" {2,}"), " ")
+            .trim()
+    }
+
+    /**
      * Fast check used by live camera ImageAnalysis to detect whether a Bangladesh NID or Smart Card
      * (front OR back, old laminated OR Smart Card) is currently visible in the camera frame.
      */
@@ -85,15 +99,18 @@ object BangladeshNidParser {
         val upper = normalizeDigits("$ocrText\n$barcodeText").uppercase()
         if (barcodeText.isNotBlank()) {
             val bcUpper = barcodeText.uppercase()
-            if ("<PIN>" in bcUpper || "<NAME>" in bcUpper || "<DOB>" in bcUpper ||
+            if ("<PIN>" in bcUpper || "</PIN>" in bcUpper ||
+                "<NAME>" in bcUpper || "<DOB>" in bcUpper || "<NID>" in bcUpper ||
                 ("NID" in bcUpper && "DOB" in bcUpper) ||
+                ("PIN:" in bcUpper && "DB:" in bcUpper) ||
+                ("NM:" in bcUpper && "DB:" in bcUpper) ||
                 "I<BGD" in bcUpper
             ) {
                 return true
             }
         }
         // Smart NID back side ICAO TD1 MRZ line
-        if (Regex("I<BGD\\d{6,}").containsMatchIn(upper.replace(" ", ""))) {
+        if (Regex("(?:I|1|\\|)<(?:B|8)(?:G|6)D\\d{6,}").containsMatchIn(upper.replace(" ", ""))) {
             return true
         }
         var score = 0
@@ -285,7 +302,8 @@ object BangladeshNidParser {
 
     private fun extractKeyedToken(text: String, keys: List<String>): String? {
         if (text.isBlank()) return null
-        for (line in text.lines()) {
+        val tokens = text.split('\n', '|', ';')
+        for (line in tokens) {
             val clean = line.trim()
             for (k in keys) {
                 val match = Regex("^${Regex.escape(k)}\\s*[:=]\\s*(.+)$", RegexOption.IGNORE_CASE).find(clean)

@@ -437,8 +437,12 @@ object SmartContentClassifier {
     private fun looksLikeNidPayload(raw: String, format: BarcodeFormatType): Boolean {
         val upper = raw.uppercase()
         if (format.is2D) {
-            if ("<PIN>" in upper || "<NAME>" in upper || "<DOB>" in upper ||
+            if ("<PIN>" in upper || "</PIN>" in upper ||
+                "<NAME>" in upper || "<DOB>" in upper || "<NID>" in upper ||
+                "<FATHER>" in upper || "<MOTHER>" in upper || "<ADDRESS>" in upper ||
                 "I<BGD" in upper.replace(" ", "") ||
+                ("PIN:" in upper && "DB:" in upper) ||
+                ("NM:" in upper && "DB:" in upper) ||
                 ("NID" in upper && "DOB" in upper)
             ) return true
         }
